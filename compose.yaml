@@ -1,0 +1,132 @@
+name: sessionsense
+
+# Settings shared by all application services. Values come from .env (if present)
+# with the defaults below; secrets default to empty.
+x-app-environment: &app-environment
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_USER: ${RABBITMQ_USER:-sessionsense}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-sessionsense-dev}
+  S3_ENDPOINT_URL: http://seaweedfs:8333
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  S3_BUCKET: ${S3_BUCKET:-sessionsense}
+  TRANSCRIBER: ${TRANSCRIBER:-stub}
+  DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+  ANALYZER: ${ANALYZER:-stub}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-}
+
+# Workers refresh a heartbeat file every few seconds while consuming.
+x-worker-healthcheck: &worker-healthcheck
+  test: ["CMD", "python", "-m", "shared.health", "/tmp/worker.heartbeat", "30"]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 20s
+
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-sessionsense}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-sessionsense-dev}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672" # management UI
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-ip.bind=0.0.0.0"]
+    ports:
+      - "127.0.0.1:8333:8333" # S3 API
+      - "127.0.0.1:9333:9333" # master UI
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *app-environment
+      DATABASE_PATH: /data/sessionsense.db
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - api-sqlite:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  media_worker:
+    build:
+      context: .
+      dockerfile: services/media_worker/Dockerfile
+    restart: unless-stopped
+    environment: *app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck: *worker-healthcheck
+
+  transcription_worker:
+    build:
+      context: .
+      dockerfile: services/transcription_worker/Dockerfile
+    restart: unless-stopped
+    environment: *app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck: *worker-healthcheck
+
+  analysis_worker:
+    build:
+      context: .
+      dockerfile: services/analysis_worker/Dockerfile
+    restart: unless-stopped
+    environment: *app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck: *worker-healthcheck
+
+volumes:
+  rabbitmq-data:
+  seaweedfs-data:
+  api-sqlite:
