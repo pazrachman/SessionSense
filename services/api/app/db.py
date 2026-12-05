@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     start_seconds    REAL NOT NULL CHECK (start_seconds >= 0),
     duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
     media_kind       TEXT CHECK (media_kind IS NULL OR media_kind IN ('full_video', 'clip')),
-    media_uri        TEXT,  -- where the uploaded file is stored; NULL until uploaded
+    media_uri        TEXT,  -- S3 key of the uploaded original; NULL until uploaded
     stage            TEXT NOT NULL CHECK (stage IN ('media', 'transcription', 'roles', 'analysis')),
     status           TEXT NOT NULL CHECK (status IN ('waiting', 'running', 'finished', 'failed')),
     status_reason    TEXT,

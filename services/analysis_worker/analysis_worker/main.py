@@ -6,15 +6,14 @@ import logging
 
 from shared import queues
 from shared.analysis import create_analyzer
-from shared.config import Settings
 from shared.rabbitmq import MessageHandler
-from shared.worker import run_worker
+from shared.worker import WorkerContext, run_worker
 
 logger = logging.getLogger(__name__)
 
 
-def make_handler(settings: Settings) -> MessageHandler:
-    analyzer = create_analyzer(settings)
+def make_handler(ctx: WorkerContext) -> MessageHandler:
+    analyzer = create_analyzer(ctx.settings)
     logger.info("Using analyzer '%s'", analyzer.name)
 
     def handle(body: bytes) -> None:

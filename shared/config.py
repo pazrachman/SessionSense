@@ -7,17 +7,14 @@ Settings object can be logged safely.
 from __future__ import annotations
 
 import os
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from pathlib import Path
 
 VALID_TRANSCRIBERS = frozenset({"stub", "deepgram"})
 VALID_ANALYZERS = frozenset({"stub", "llm"})
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
 DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MiB: a full session video
-DEFAULT_UPLOAD_DIR = str(Path(tempfile.gettempdir()) / "sessionsense-uploads")
 
 UserTokens = tuple[tuple[str, str], ...]
 
@@ -64,6 +61,9 @@ class Settings:
     rabbitmq_vhost: str = "/"
 
     s3_endpoint_url: str = "http://localhost:8333"
+    # Host used to sign presigned URLs; must be reachable by whoever opens them.
+    s3_public_endpoint_url: str = "http://localhost:8333"
+    s3_region: str = "us-east-1"
     s3_access_key: str = _secret()
     s3_secret_key: str = _secret()
     s3_bucket: str = "sessionsense"
@@ -80,7 +80,6 @@ class Settings:
 
     # API only
     user_tokens: UserTokens = field(default=(), repr=False, metadata={"secret": True})
-    upload_dir: str = DEFAULT_UPLOAD_DIR
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
 
     def __post_init__(self) -> None:
@@ -124,6 +123,8 @@ class Settings:
             rabbitmq_password=get("RABBITMQ_PASSWORD", defaults.rabbitmq_password),
             rabbitmq_vhost=get("RABBITMQ_VHOST", defaults.rabbitmq_vhost),
             s3_endpoint_url=get("S3_ENDPOINT_URL", defaults.s3_endpoint_url),
+            s3_public_endpoint_url=get("S3_PUBLIC_ENDPOINT_URL", defaults.s3_public_endpoint_url),
+            s3_region=get("S3_REGION", defaults.s3_region),
             s3_access_key=get("S3_ACCESS_KEY", defaults.s3_access_key),
             s3_secret_key=get("S3_SECRET_KEY", defaults.s3_secret_key),
             s3_bucket=get("S3_BUCKET", defaults.s3_bucket),
@@ -135,7 +136,6 @@ class Settings:
             llm_model=get("LLM_MODEL", defaults.llm_model),
             worker_heartbeat_file=get("WORKER_HEARTBEAT_FILE", defaults.worker_heartbeat_file),
             user_tokens=parse_user_tokens(env.get("USER_TOKENS", "")),
-            upload_dir=get("UPLOAD_DIR", defaults.upload_dir),
             max_upload_bytes=get_int("MAX_UPLOAD_BYTES", defaults.max_upload_bytes),
         )
 

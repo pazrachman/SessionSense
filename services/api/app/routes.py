@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
-import shutil
 import uuid
 from pathlib import Path
 
@@ -26,13 +26,13 @@ from app.schemas import (
 from shared import queues
 from shared.config import Settings
 from shared.publisher import PublishError, RabbitPublisher
+from shared.storage import Storage, StorageError
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ROLE_LABELS = frozenset({"client", "therapist"})
 ACCEPTED_UPLOAD_TYPES = ("video/", "audio/", "application/octet-stream")
-UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 def get_db(request: Request) -> Database:
@@ -41,6 +41,10 @@ def get_db(request: Request) -> Database:
 
 def get_publisher(request: Request) -> RabbitPublisher:
     return request.app.state.publisher
+
+
+def get_storage(request: Request) -> Storage:
+    return request.app.state.storage
 
 
 def get_settings(request: Request) -> Settings:
@@ -158,6 +162,14 @@ def _safe_filename(name: str | None) -> str:
     return cleaned or "upload.bin"
 
 
+def _rollback_upload(db: Database, storage: Storage, job_id: str, key: str, reason: str) -> None:
+    db.detach_media(job_id, reason)
+    try:
+        storage.delete(key)
+    except StorageError:
+        logger.warning("Could not delete partial upload for job %s", job_id)
+
+
 @router.post("/jobs/{job_id}/media", response_model=JobStatus, status_code=status.HTTP_202_ACCEPTED)
 def upload_media(
     job_id: str,
@@ -165,6 +177,7 @@ def upload_media(
     owner: str = Depends(current_user),
     db: Database = Depends(get_db),
     publisher: RabbitPublisher = Depends(get_publisher),
+    storage: Storage = Depends(get_storage),
     settings: Settings = Depends(get_settings),
 ) -> JobStatus:
     job_id = _parse_job_id(job_id)
@@ -179,42 +192,46 @@ def upload_media(
     if not content_type.startswith(ACCEPTED_UPLOAD_TYPES):
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload a video or audio file")
 
-    # Temporary local storage; replaced by SeaweedFS (S3) in the next step.
-    job_dir = Path(settings.upload_dir) / job_id
-    destination = job_dir / _safe_filename(file.filename)
-    job_dir.mkdir(parents=True, exist_ok=True)
-    size = 0
-    try:
-        with destination.open("wb") as out:
-            while chunk := file.file.read(UPLOAD_CHUNK_BYTES):
-                size += len(chunk)
-                if size > settings.max_upload_bytes:
-                    raise HTTPException(
-                        status.HTTP_413_CONTENT_TOO_LARGE,
-                        f"File is larger than {settings.max_upload_bytes} bytes",
-                    )
-                out.write(chunk)
-        if size == 0:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The uploaded file is empty")
-    except BaseException:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise
+    # Starlette has already spooled the upload to a temp file, so its size is known.
+    size = file.file.seek(0, os.SEEK_END)
+    file.file.seek(0)
+    if size == 0:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The uploaded file is empty")
+    if size > settings.max_upload_bytes:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE, f"File is larger than {settings.max_upload_bytes} bytes"
+        )
 
-    received = "Media file received; waiting for the media worker."
-    if not db.attach_media(job_id, owner, str(destination), received):
-        shutil.rmtree(job_dir, ignore_errors=True)
+    # Claim the job before touching storage, so a concurrent upload gets 409
+    # instead of overwriting this one's object.
+    key = f"originals/{job_id}/{_safe_filename(file.filename)}"
+    original_reason = job["status_reason"]
+    if not db.attach_media(job_id, owner, key, "Media file received; waiting for the media worker."):
         raise HTTPException(status.HTTP_409_CONFLICT, "A media file was already uploaded for this job")
+
+    try:
+        storage.upload_fileobj(file.file, key, content_type=content_type)
+    except StorageError as exc:
+        logger.error("Could not store media for job %s: %s", job_id, exc)
+        _rollback_upload(db, storage, job_id, key, original_reason)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Could not store the file, please retry later"
+        ) from None
 
     try:
         publisher.publish(
             queues.MEDIA_JOBS,
-            {"job_id": job_id, "stage": "media", "media_kind": job["media_kind"],
-             "file_path": str(destination)},
+            {
+                "job_id": job_id,
+                "media_kind": job["media_kind"],
+                "start_seconds": job["start_seconds"],
+                "duration_seconds": job["duration_seconds"],
+                "source_key": key,
+            },
         )
     except PublishError:
         logger.error("Could not queue media job %s; upload rolled back", job_id)
-        db.detach_media(job_id, job["status_reason"])
-        shutil.rmtree(job_dir, ignore_errors=True)
+        _rollback_upload(db, storage, job_id, key, original_reason)
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Could not queue the job, please retry later"
         ) from None

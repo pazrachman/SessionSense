@@ -9,8 +9,11 @@ x-app-environment: &app-environment
   RABBITMQ_USER: ${RABBITMQ_USER:-sessionsense}
   RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-sessionsense-dev}
   S3_ENDPOINT_URL: http://seaweedfs:8333
-  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
-  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  # Presigned URLs are signed for this host (the browser's view of SeaweedFS).
+  S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL:-http://localhost:8333}
+  # Dev-only defaults; override in .env for anything shared.
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-sessionsense-dev-access}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-sessionsense-dev-secret-change-me}
   S3_BUCKET: ${S3_BUCKET:-sessionsense}
   TRANSCRIBER: ${TRANSCRIBER:-stub}
   DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
@@ -48,12 +51,17 @@ services:
   seaweedfs:
     image: chrislusf/seaweedfs:latest
     restart: unless-stopped
-    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-ip.bind=0.0.0.0"]
+    # Generates the S3 identity config from the keys below, then runs `weed server`.
+    entrypoint: ["/bin/sh", "/sessionsense/entrypoint.sh"]
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-sessionsense-dev-access}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-sessionsense-dev-secret-change-me}
     ports:
       - "127.0.0.1:8333:8333" # S3 API
       - "127.0.0.1:9333:9333" # master UI
     volumes:
       - seaweedfs-data:/data
+      - ./infra/seaweedfs/entrypoint.sh:/sessionsense/entrypoint.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
       interval: 10s
@@ -126,6 +134,8 @@ services:
     environment: *app-environment
     depends_on:
       rabbitmq:
+        condition: service_healthy
+      seaweedfs:
         condition: service_healthy
     healthcheck: *worker-healthcheck
 

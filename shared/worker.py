@@ -5,14 +5,26 @@ from __future__ import annotations
 import logging
 import signal
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import FrameType
 
 from shared.config import Settings
 from shared.health import touch
 from shared.logging_setup import setup_logging
+from shared.publisher import RabbitPublisher
 from shared.rabbitmq import MessageHandler, connect_with_retry, consume, declare_queues
+from shared.storage import Storage
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WorkerContext:
+    """What a worker's handler factory gets to build its message handler."""
+
+    settings: Settings
+    storage: Storage
+    publisher: RabbitPublisher
 
 
 def _exit_on_sigterm(signum: int, _frame: FrameType | None) -> None:
@@ -23,15 +35,18 @@ def _exit_on_sigterm(signum: int, _frame: FrameType | None) -> None:
 def run_worker(
     service_name: str,
     queue: str,
-    handler_factory: Callable[[Settings], MessageHandler],
+    handler_factory: Callable[[WorkerContext], MessageHandler],
 ) -> None:
-    """Load settings, connect to RabbitMQ, declare ``queue`` and consume it forever."""
+    """Load settings, prepare storage, connect to RabbitMQ and consume ``queue`` forever."""
     settings = Settings.from_env()
     setup_logging(service_name, settings.log_level, settings.secret_values())
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
 
     logger.info("Starting with settings: %s", settings.describe())
-    handler = handler_factory(settings)
+    storage = Storage(settings)
+    storage.ensure_bucket()
+    publisher = RabbitPublisher(settings)
+    handler = handler_factory(WorkerContext(settings, storage, publisher))
 
     connection = connect_with_retry(settings)
     try:
@@ -47,5 +62,6 @@ def run_worker(
     except (KeyboardInterrupt, SystemExit):
         logger.info("Shutting down")
     finally:
+        publisher.close()
         if connection.is_open:
             connection.close()

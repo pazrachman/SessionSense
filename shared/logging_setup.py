@@ -43,5 +43,6 @@ def setup_logging(service_name: str, level: str = "INFO", secrets: Iterable[str]
     root.handlers[:] = [handler]
     root.setLevel(level.upper())
 
-    # pika is very chatty at INFO level.
-    logging.getLogger("pika").setLevel(logging.WARNING)
+    # pika is very chatty at INFO level; botocore DEBUG output can include request headers.
+    for noisy in ("pika", "boto3", "botocore", "s3transfer", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)

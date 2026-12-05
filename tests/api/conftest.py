@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from app.db import Database
 from app.main import create_app
 from shared.config import Settings
+from shared.storage import StorageStub
 from tests.stubs import PublisherStub
 
 ALICE_TOKEN = "alice-test-token"
@@ -17,7 +18,6 @@ YOUTUBE_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 def settings(tmp_path) -> Settings:
     return Settings(
         database_path=str(tmp_path / "test.db"),
-        upload_dir=str(tmp_path / "uploads"),
         max_upload_bytes=1024,
         user_tokens=(("alice", ALICE_TOKEN), ("bob", BOB_TOKEN)),
     )
@@ -29,8 +29,13 @@ def publisher(settings) -> PublisherStub:
 
 
 @pytest.fixture
-def client(settings, publisher) -> Iterator[TestClient]:
-    app = create_app(settings, publisher=publisher, start_consumer=False)
+def storage(tmp_path) -> StorageStub:
+    return StorageStub(tmp_path / "s3")
+
+
+@pytest.fixture
+def client(settings, publisher, storage) -> Iterator[TestClient]:
+    app = create_app(settings, publisher=publisher, storage=storage, start_consumer=False)
     with TestClient(app) as test_client:  # runs lifespan: creates the tables
         yield test_client
 

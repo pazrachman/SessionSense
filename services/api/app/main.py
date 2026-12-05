@@ -1,7 +1,7 @@
 """SessionSense HTTP API.
 
 Run with ``uvicorn app.main:build_app --factory``; tests call ``create_app``
-with their own settings and publisher.
+with their own settings, publisher and storage.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from app.routes import router
 from shared.config import Settings
 from shared.logging_setup import setup_logging
 from shared.publisher import RabbitPublisher
+from shared.storage import Storage
 
 logger = logging.getLogger(__name__)
 
@@ -25,15 +26,18 @@ logger = logging.getLogger(__name__)
 def create_app(
     settings: Settings,
     publisher: RabbitPublisher | None = None,
+    storage: Storage | None = None,
     start_consumer: bool = True,
 ) -> FastAPI:
     db = Database(settings.database_path)
     publisher = publisher if publisher is not None else RabbitPublisher(settings)
+    storage = storage if storage is not None else Storage(settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info("Starting with settings: %s", settings.describe())
         db.init_schema()
+        storage.ensure_bucket()
         if not settings.user_tokens:
             logger.warning("USER_TOKENS is empty: every authenticated request will get 401")
         consumer = JobEventConsumer(settings, db) if start_consumer else None
@@ -48,10 +52,11 @@ def create_app(
                 consumer.stop()
             publisher.close()
 
-    app = FastAPI(title="SessionSense API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="SessionSense API", version="0.3.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.db = db
     app.state.publisher = publisher
+    app.state.storage = storage
     app.include_router(router)
 
     @app.get("/health")

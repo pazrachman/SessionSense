@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -104,29 +105,62 @@ def consume(
     on_tick: Callable[[], None] | None = None,
     inactivity_timeout: float = 5.0,
     stop_event: threading.Event | None = None,
+    poll_interval: float = 1.0,
 ) -> None:
     """Consume messages one at a time until ``stop_event`` is set (forever if None).
 
-    Messages are acked when ``handler`` returns and rejected (not requeued) when
-    it raises. ``on_tick`` runs on every loop iteration, including idle ones,
-    which lets workers refresh a liveness heartbeat. ``stop_event`` is checked
-    at least every ``inactivity_timeout`` seconds.
+    Each message is handled in a separate thread so that long work (FFmpeg,
+    remote APIs) does not starve the connection. pika channels are not
+    thread-safe, so the handler thread never touches ``channel``: while it runs,
+    this (consumer) thread keeps processing heartbeats, then acks the message
+    itself when ``handler`` returns, or rejects it (no requeue) when it raises.
+
+    ``on_tick`` runs on every loop iteration, including idle ones and while a
+    handler is running, which lets workers refresh a liveness heartbeat.
+    ``stop_event`` is checked between messages, at least every
+    ``inactivity_timeout`` seconds; a running handler is allowed to finish.
     """
     channel.basic_qos(prefetch_count=1)
-    for method, _properties, body in channel.consume(queue, inactivity_timeout=inactivity_timeout):
-        if stop_event is not None and stop_event.is_set():
-            channel.cancel()  # unacked deliveries go back to the queue
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="message-handler")
+    try:
+        for method, _properties, body in channel.consume(
+            queue, inactivity_timeout=inactivity_timeout
+        ):
+            if stop_event is not None and stop_event.is_set():
+                channel.cancel()  # unacked deliveries go back to the queue
+                return
+            if on_tick is not None:
+                on_tick()
+            if method is None:  # inactivity timeout, no message
+                continue
+
+            future = executor.submit(handler, body)
+            _wait_keeping_connection_alive(channel, future, on_tick, poll_interval)
+
+            error = future.exception()
+            if error is not None:
+                logger.error(
+                    "Failed to handle message %s from '%s'; rejecting it",
+                    method.delivery_tag, queue, exc_info=error,
+                )
+                channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            else:
+                channel.basic_ack(delivery_tag=method.delivery_tag)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _wait_keeping_connection_alive(
+    channel: BlockingChannel,
+    future: Future[None],
+    on_tick: Callable[[], None] | None,
+    poll_interval: float,
+) -> None:
+    """Block until ``future`` is done, servicing heartbeats on the consumer thread."""
+    while True:
+        done, _ = wait([future], timeout=poll_interval)
+        if done:
             return
+        channel.connection.process_data_events(time_limit=0)
         if on_tick is not None:
             on_tick()
-        if method is None:  # inactivity timeout, no message
-            continue
-        try:
-            handler(body)
-        except Exception:
-            logger.exception(
-                "Failed to handle message %s from '%s'; rejecting it", method.delivery_tag, queue
-            )
-            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
-            continue
-        channel.basic_ack(delivery_tag=method.delivery_tag)

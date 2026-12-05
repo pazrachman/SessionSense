@@ -1,23 +1,15 @@
-"""Media worker: will prepare uploaded recordings (e.g. normalize audio) for transcription."""
+"""Media worker: cuts the session excerpt with FFmpeg and extracts audio for transcription."""
 
 from __future__ import annotations
 
-import logging
-
+from media_worker.handler import MediaJobHandler
 from shared import queues
-from shared.config import Settings
 from shared.rabbitmq import MessageHandler
-from shared.worker import run_worker
-
-logger = logging.getLogger(__name__)
+from shared.worker import WorkerContext, run_worker
 
 
-def make_handler(_settings: Settings) -> MessageHandler:
-    def handle(body: bytes) -> None:
-        # Message bodies may contain session data, so only their size is logged.
-        logger.info("Received media job (%d bytes); processing not implemented yet", len(body))
-
-    return handle
+def make_handler(ctx: WorkerContext) -> MessageHandler:
+    return MediaJobHandler(ctx.storage, ctx.publisher)
 
 
 def main() -> None:

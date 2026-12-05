@@ -5,16 +5,15 @@ from __future__ import annotations
 import logging
 
 from shared import queues
-from shared.config import Settings
 from shared.rabbitmq import MessageHandler
 from shared.transcription import create_transcriber
-from shared.worker import run_worker
+from shared.worker import WorkerContext, run_worker
 
 logger = logging.getLogger(__name__)
 
 
-def make_handler(settings: Settings) -> MessageHandler:
-    transcriber = create_transcriber(settings)
+def make_handler(ctx: WorkerContext) -> MessageHandler:
+    transcriber = create_transcriber(ctx.settings)
     logger.info("Using transcriber '%s'", transcriber.name)
 
     def handle(body: bytes) -> None:
