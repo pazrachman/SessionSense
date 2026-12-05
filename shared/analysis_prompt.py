@@ -7,7 +7,7 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 SYSTEM_PROMPT = """\
 You help a therapist review a short excerpt of their own therapy session. You receive short,
@@ -17,12 +17,17 @@ and the text.
 Return JSON only, matching the schema, with:
 
 1. findings: what the client talks about and how they feel about it. Each finding has
-   - topic: a short lowercase label for what the client talks about, e.g. "work", "family", "sleep".
+   - topic: a broad lowercase label for what the client talks about, preferably one of: work,
+     relationships, family, self-worth, health, anger, coping, daily life. If none fits, use
+     another single broad word. Do not put details in the topic ("work", not "conflict with
+     my manager"): put the specific detail in the explanation. Topics are searched across
+     sessions, so the same subject should get the same label every time.
    - feeling: the client's feeling about that topic, e.g. happiness, sadness, frustration, anxiety,
      anger, relief, shame, hope. Use "mixed" when the client expresses opposing feelings at once and
      "unclear" when the words do not show a feeling.
    - client_turn_ids: the turn_ids of the CLIENT turns that show this. Cite client turns only.
-   - explanation: one or two sentences on why the cited words show this feeling.
+   - explanation: one or two sentences naming the specific detail (who or what, e.g. "conflict
+     with her manager about deadlines") and why the cited words show this feeling.
 2. follow_up_questions: at most 3 questions the therapist could ask next time. Each has question,
    reason and client_turn_ids (the client turns that motivate it).
 3. insufficient_evidence: true when the excerpt is too short or vague to support findings or

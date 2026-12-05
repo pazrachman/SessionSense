@@ -6,12 +6,13 @@ import logging
 import os
 import re
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import sqlite3
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, UploadFile, status
 
 from app.analysis_queue import queue_analysis
 from app.auth import current_user
@@ -19,12 +20,16 @@ from app.db import Database, NewJob, NewTurn, utc_now
 from app.schemas import (
     AnalysisResultResponse,
     AnalysisStats,
+    ClipLinkResponse,
     CreateSessionsRequest,
     Evidence,
     FindingOut,
     QuestionOut,
     RejectedOut,
+    TopicFindingOut,
     TopicOut,
+    TopicQuestionOut,
+    TopicSearchResponse,
     CreateSessionsResponse,
     FieldError,
     ItemResult,
@@ -42,7 +47,8 @@ from app.youtube import youtube_link
 from shared import queues
 from shared.config import Settings
 from shared.publisher import PublishError, RabbitPublisher
-from shared.storage import Storage, StorageError
+from shared.citations import MAX_TOPIC_LENGTH, UNCLEAR, normalize_topic
+from shared.storage import Storage, StorageError, clip_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -253,6 +259,29 @@ def _feelings_over_time(feelings: list[str]) -> list[str]:
     return sequence
 
 
+def _turns_by_id(db: Database, job_id: str) -> dict[str, sqlite3.Row]:
+    return {t["turn_id"]: t for t in db.list_turns(job_id)}
+
+
+def _evidence(
+    url: str, job_start: float, turns: dict[str, sqlite3.Row], turn_ids: list[str]
+) -> list[Evidence]:
+    """Quotes, speakers and times come from the stored turns, never from model text."""
+    return [
+        Evidence(
+            turn_id=turn_id, speaker=turns[turn_id]["speaker"],
+            start=turns[turn_id]["start_seconds"], end=turns[turn_id]["end_seconds"],
+            quote=turns[turn_id]["text"],
+            youtube_link=youtube_link(url, job_start + turns[turn_id]["start_seconds"]),
+        )
+        for turn_id in turn_ids if turn_id in turns
+    ]
+
+
+def _first_start(items: list[Evidence]) -> float:
+    return min((e.start for e in items), default=float("inf"))
+
+
 @router.get("/jobs/{job_id}/result", response_model=AnalysisResultResponse)
 def get_result(
     job_id: str, owner: str = Depends(current_user), db: Database = Depends(get_db)
@@ -265,22 +294,10 @@ def get_result(
             status.HTTP_409_CONFLICT, f"Analysis not ready (job is {job['stage']}/{job['status']})"
         )
 
-    turns = {t["turn_id"]: t for t in db.list_turns(job["job_id"])}
+    turns = _turns_by_id(db, job["job_id"])
 
     def evidence(turn_ids: list[str]) -> list[Evidence]:
-        # Quotes, speakers and times come from the stored turns, never from model text.
-        return [
-            Evidence(
-                turn_id=turn_id, speaker=turns[turn_id]["speaker"],
-                start=turns[turn_id]["start_seconds"], end=turns[turn_id]["end_seconds"],
-                quote=turns[turn_id]["text"],
-                youtube_link=youtube_link(job["youtube_url"], job["start_seconds"] + turns[turn_id]["start_seconds"]),
-            )
-            for turn_id in turn_ids if turn_id in turns
-        ]
-
-    def first_start(items: list[Evidence]) -> float:
-        return min((e.start for e in items), default=float("inf"))
+        return _evidence(job["youtube_url"], job["start_seconds"], turns, turn_ids)
 
     items = db.list_analysis_items(job["job_id"])
     by_topic: dict[str, list[tuple[float, int, FindingOut]]] = {}
@@ -291,8 +308,8 @@ def get_result(
             continue
         cited = evidence(item["client_turn_ids"])
         if item["kind"] == "finding":
-            finding = FindingOut(feeling=item["feeling"] or "unclear", explanation=item["text"] or "", evidence=cited)
-            by_topic.setdefault(item["topic"], []).append((first_start(cited), item["position"], finding))
+            finding = FindingOut(feeling=item["feeling"] or UNCLEAR, explanation=item["text"] or "", evidence=cited)
+            by_topic.setdefault(item["topic"], []).append((_first_start(cited), item["position"], finding))
         else:
             questions.append(QuestionOut(question=item["text"] or "", reason=item["reason"] or "", evidence=cited))
 
@@ -456,3 +473,138 @@ def upload_media(
     row = db.get_job(job_id, owner)
     assert row is not None
     return JobStatus(**_job_fields(row))
+
+
+# ---- topic search -------------------------------------------------------
+
+
+def topic_matches(term: str, topic: str) -> bool:
+    """Whole-word match of a normalized ``term`` inside a normalized ``topic``.
+
+    "work" matches "work" and "work stress" but not "homework". Any non-word
+    character (space, hyphen, ...) separates words, so "worth" matches "self-worth".
+    """
+    return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", topic) is not None
+
+
+@router.get("/topics/search", response_model=TopicSearchResponse)
+def search_topics(
+    topic: str = Query(..., min_length=1, max_length=MAX_TOPIC_LENGTH,
+                       description="Whole words, case-insensitive: 'work' matches 'work stress', not 'homework'."),
+    owner: str = Depends(current_user),
+    db: Database = Depends(get_db),
+) -> TopicSearchResponse:
+    term = normalize_topic(topic)  # same normalization as stored topics
+    if not term:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "topic must not be blank")
+
+    # Findings grouped by job; jobs stay in the query's order (oldest session first).
+    by_job: dict[str, list[dict[str, Any]]] = {}
+    for item in db.kept_findings_containing(owner, term):
+        if topic_matches(term, item["topic"] or ""):
+            by_job.setdefault(item["job_id"], []).append(item)
+
+    questions_by_job: dict[str, list[dict[str, Any]]] = {}
+    for question in db.kept_questions(list(by_job)):
+        questions_by_job.setdefault(question["job_id"], []).append(question)
+
+    results: list[TopicFindingOut] = []
+    questions: list[TopicQuestionOut] = []
+    for job_id, findings in by_job.items():
+        first = findings[0]
+        title, url, job_start = first["title"], first["youtube_url"], first["job_start_seconds"]
+        turns = _turns_by_id(db, job_id)
+
+        session_findings = []
+        for item in findings:
+            cited = _evidence(url, job_start, turns, item["client_turn_ids"])
+            session_findings.append((_first_start(cited), item["position"], TopicFindingOut(
+                session_title=title, job_id=job_id, topic=item["topic"],
+                feeling=item["feeling"] or UNCLEAR, explanation=item["text"] or "", evidence=cited,
+            )))
+        session_findings.sort(key=lambda entry: entry[:2])
+        results += [entry[2] for entry in session_findings]
+
+        cited_turns = {turn_id for item in findings for turn_id in item["client_turn_ids"]}
+        session_questions = []
+        for question in questions_by_job.get(job_id, []):
+            if cited_turns.isdisjoint(question["client_turn_ids"]):
+                continue
+            cited = _evidence(url, job_start, turns, question["client_turn_ids"])
+            session_questions.append((_first_start(cited), question["position"], TopicQuestionOut(
+                session_title=title, job_id=job_id, question=question["text"] or "",
+                reason=question["reason"] or "", evidence=cited,
+            )))
+        session_questions.sort(key=lambda entry: entry[:2])
+        questions += [entry[2] for entry in session_questions]
+
+    logger.info("User %s searched topics: %d findings in %d sessions", owner, len(results), len(by_job))
+    return TopicSearchResponse(topic=term, results=results, follow_up_questions=questions)
+
+
+# ---- clip links ---------------------------------------------------------
+
+
+def _seconds(value: float) -> str:
+    """Compact media-fragment time: 3.5 -> '3.5', 8.0 -> '8', at most 3 decimals."""
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def media_fragment(start: float, end: float) -> str:
+    return f"#t={_seconds(start)},{_seconds(end)}"
+
+
+@router.get("/jobs/{job_id}/clip-link", response_model=ClipLinkResponse)
+def get_clip_link(
+    job_id: str,
+    response: Response,
+    turn_id: str | None = Query(None, max_length=20, pattern=r"^t[1-9][0-9]*$",
+                                description="Play only this turn: appends #t=<start>,<end>."),
+    owner: str = Depends(current_user),
+    db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    settings: Settings = Depends(get_settings),
+) -> ClipLinkResponse:
+    job = db.get_job(_parse_job_id(job_id), owner)
+    if job is None:
+        raise _not_found()
+    job_id = job["job_id"]
+    if job["source_type"] == "transcript":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, {
+            "message": "This session was submitted as a transcript, so no clip is stored; "
+                       f"use the YouTube links in GET /jobs/{job_id}/transcript or /result instead.",
+            "youtube_link": youtube_link(job["youtube_url"], job["start_seconds"]),
+        })
+    if job["stage"] == "media":
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"Clip not ready yet (job is {job['stage']}/{job['status']})")
+
+    turn = None
+    if turn_id is not None:
+        turn = db.get_turn(job_id, turn_id)
+        if turn is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Turn not found")
+
+    key = clip_key(job_id)
+    ttl = settings.clip_link_ttl_seconds
+    try:
+        if not storage.exists(key):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "The clip for this job is missing from storage")
+        url = storage.presigned_url(key, ttl)
+    except StorageError as exc:
+        logger.error("Could not sign a clip link for job %s (%s)", job_id, type(exc).__name__)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Could not create the clip link, please retry later"
+        ) from None
+    if turn is not None:
+        url += media_fragment(turn["start_seconds"], turn["end_seconds"])
+
+    response.headers["Cache-Control"] = "no-store"  # the URL is a short-lived credential
+    expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).isoformat(timespec="seconds")
+    # Never log the URL itself.
+    logger.info("Issued clip link for job %s (turn %s, expires in %ds)", job_id, turn_id or "-", ttl)
+    return ClipLinkResponse(
+        job_id=job_id, url=url, expires_in_seconds=ttl, expires_at=expires_at, turn_id=turn_id,
+        start=turn["start_seconds"] if turn is not None else None,
+        end=turn["end_seconds"] if turn is not None else None,
+    )

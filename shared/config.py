@@ -15,6 +15,8 @@ VALID_ANALYZERS = frozenset({"stub", "llm"})
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
 DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MiB: a full session video
+DEFAULT_CLIP_LINK_TTL_SECONDS = 600  # presigned clip links expire after 10 minutes
+MAX_PRESIGN_SECONDS = 7 * 24 * 3600  # SigV4 limit
 
 UserTokens = tuple[tuple[str, str], ...]
 
@@ -82,6 +84,7 @@ class Settings:
     # API only
     user_tokens: UserTokens = field(default=(), repr=False, metadata={"secret": True})
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+    clip_link_ttl_seconds: int = DEFAULT_CLIP_LINK_TTL_SECONDS
 
     def __post_init__(self) -> None:
         if self.transcriber not in VALID_TRANSCRIBERS:
@@ -100,6 +103,8 @@ class Settings:
             raise ValueError("LLM_MAX_TOKENS must be a positive integer")
         if self.max_upload_bytes <= 0:
             raise ValueError("MAX_UPLOAD_BYTES must be a positive integer")
+        if not 1 <= self.clip_link_ttl_seconds <= MAX_PRESIGN_SECONDS:
+            raise ValueError(f"CLIP_LINK_TTL_SECONDS must be between 1 and {MAX_PRESIGN_SECONDS}")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -141,6 +146,7 @@ class Settings:
             worker_heartbeat_file=get("WORKER_HEARTBEAT_FILE", defaults.worker_heartbeat_file),
             user_tokens=parse_user_tokens(env.get("USER_TOKENS", "")),
             max_upload_bytes=get_int("MAX_UPLOAD_BYTES", defaults.max_upload_bytes),
+            clip_link_ttl_seconds=get_int("CLIP_LINK_TTL_SECONDS", defaults.clip_link_ttl_seconds),
         )
 
     def secret_values(self) -> list[str]:

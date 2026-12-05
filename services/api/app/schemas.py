@@ -232,6 +232,35 @@ class AnalysisResultResponse(BaseModel):
     rejected: list[RejectedOut]
 
 
+class TopicFindingOut(FindingOut):
+    session_title: str
+    job_id: str
+    topic: str
+
+
+class TopicQuestionOut(QuestionOut):
+    session_title: str
+    job_id: str
+
+
+class TopicSearchResponse(BaseModel):
+    topic: str
+    results: list[TopicFindingOut]
+    follow_up_questions: list[TopicQuestionOut]
+
+
+class ClipLinkResponse(BaseModel):
+    """Never log ``url``: it grants access to the clip until it expires."""
+
+    job_id: str
+    url: str
+    expires_in_seconds: int
+    expires_at: str
+    turn_id: str | None = None
+    start: float | None = None
+    end: float | None = None
+
+
 class JobEvent(BaseModel):
     """Progress message published by workers on the job.events queue."""
 

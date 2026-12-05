@@ -193,3 +193,14 @@ def test_transcript_text_is_not_logged(caplog):
     caplog.set_level("DEBUG")
     analyzer_with(lambda r: httpx.Response(200, json=completion(GOOD))).analyze(build_exchanges(turns(4)))
     assert "Fictional line" not in caplog.text and API_KEY not in caplog.text
+
+
+def test_prompt_v2_asks_for_broad_topic_labels():
+    assert PROMPT_VERSION == "v2"  # part of the analysis cache key: v1 results miss
+    for label in ("work", "relationships", "family", "self-worth", "health", "anger", "coping", "daily life"):
+        assert label in SYSTEM_PROMPT
+    assert "put the specific detail in the explanation" in SYSTEM_PROMPT
+
+
+def test_cache_identity_changes_with_prompt_version():
+    assert "prompt-v2" in AnalyzerStub().cache_identity

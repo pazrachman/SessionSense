@@ -24,6 +24,13 @@ docker compose ps      # all services should be "healthy"
 
 `TRANSCRIBER=stub|deepgram` and `ANALYZER=stub|llm` select the implementation. Both default to `stub`.
 
+## Topic search and clip links
+
+- `GET /topics/search?topic=work`: kept findings from the caller's finished sessions whose topic contains the search words as whole words, case-insensitive ("work" matches "work" and "work stress", not "homework"). Each result has the session title, job_id, topic, feeling ("unclear" when it cannot be told), explanation, and evidence quoted from the stored turns with YouTube links. Results are ordered oldest session first, then by time. Follow-up questions that cite the same turns as those findings are returned too.
+- `GET /jobs/{job_id}/clip-link[?turn_id=t3]`: a presigned URL to the stored excerpt clip, valid for `CLIP_LINK_TTL_SECONDS` (default 600). With `turn_id`, `#t=<start>,<end>` is appended so the browser plays exactly that turn. Transcript-only sessions have no clip: you get a 404 that points to the YouTube link. A media job that hasn't been processed yet gets a 409. The URL is never logged.
+
+Analysis prompt v2 asks for broad topic labels (work, relationships, family, self-worth, health, anger, coping, daily life) and puts the detail in the explanation, so topic search groups related findings. Bumping `PROMPT_VERSION` changes the analysis cache key, so results from v1 are not reused.
+
 ## Tests
 
 ```bash

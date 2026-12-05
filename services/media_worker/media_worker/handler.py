@@ -25,7 +25,7 @@ from media_worker.ffmpeg import (
 )
 from shared import queues
 from shared.publisher import RabbitPublisher
-from shared.storage import ObjectNotFound, Storage, StorageError
+from shared.storage import ObjectNotFound, Storage, StorageError, clip_key
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +44,6 @@ class MediaJobError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-def clip_key(job_id: str) -> str:
-    return f"clips/{job_id}/clip.mp4"
 
 
 def audio_key(job_id: str) -> str:

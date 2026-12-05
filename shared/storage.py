@@ -16,11 +16,10 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared.config import Settings
+from shared.config import MAX_PRESIGN_SECONDS, Settings
 
 logger = logging.getLogger(__name__)
 
-MAX_PRESIGN_SECONDS = 7 * 24 * 3600  # SigV4 limit
 NOT_FOUND_CODES = {"404", "NoSuchKey", "NoSuchBucket", "NotFound"}
 BUCKET_EXISTS_CODES = {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}
 
@@ -37,6 +36,11 @@ def validate_key(key: str) -> str:
     if not key or key.startswith("/") or "\\" in key or ".." in key.split("/"):
         raise ValueError("invalid object key")
     return key
+
+
+def clip_key(job_id: str) -> str:
+    """Key of the cut excerpt video the media worker stores for a media job."""
+    return f"clips/{job_id}/clip.mp4"
 
 
 def _error_code(exc: ClientError) -> str:

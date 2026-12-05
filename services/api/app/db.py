@@ -437,11 +437,51 @@ class Database:
                 "rejection_reasons, raw_item FROM analysis_items WHERE job_id = ? ORDER BY position",
                 (job_id,),
             ).fetchall()
-        items = []
-        for row in rows:
-            item = dict(row)
-            item["client_turn_ids"] = json.loads(item["client_turn_ids"])
-            item["rejection_reasons"] = json.loads(item["rejection_reasons"])
-            item["raw_item"] = None if item["raw_item"] is None else json.loads(item["raw_item"])
-            items.append(item)
-        return items
+        return [_decode_item(row) for row in rows]
+
+    def kept_findings_containing(self, owner: str, term: str) -> list[dict[str, Any]]:
+        """Kept findings of ``owner``'s finished jobs whose topic contains ``term``.
+
+        A coarse prefilter (substring, on topics already stored lowercase); the
+        caller narrows it to whole words. Ordered oldest session first.
+        """
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT j.job_id, j.title, j.youtube_url, j.start_seconds AS job_start_seconds, "
+                "i.item_id, i.kind, i.status, i.position, i.topic, i.feeling, i.text, i.reason, "
+                "i.client_turn_ids, i.rejection_reasons, i.raw_item "
+                "FROM analysis_items i JOIN jobs j ON j.job_id = i.job_id "
+                "WHERE j.owner = ? AND j.stage = 'analysis' AND j.status = 'finished' "
+                "AND i.kind = 'finding' AND i.status = 'kept' AND instr(i.topic, ?) > 0 "
+                "ORDER BY j.created_at, j.rowid, i.position",
+                (owner, term),
+            ).fetchall()
+        return [_decode_item(row) for row in rows]
+
+    def kept_questions(self, job_ids: Sequence[str]) -> list[dict[str, Any]]:
+        if not job_ids:
+            return []
+        marks = ", ".join("?" for _ in job_ids)
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT job_id, item_id, kind, status, position, topic, feeling, text, reason, "
+                "client_turn_ids, rejection_reasons, raw_item FROM analysis_items "
+                f"WHERE job_id IN ({marks}) AND kind = 'question' AND status = 'kept' "
+                "ORDER BY job_id, position",
+                list(job_ids),
+            ).fetchall()
+        return [_decode_item(row) for row in rows]
+
+    def get_turn(self, job_id: str, turn_id: str) -> sqlite3.Row | None:
+        with self.transaction() as conn:
+            return conn.execute(
+                f"SELECT {TURN_COLUMNS} FROM turns WHERE job_id = ? AND turn_id = ?", (job_id, turn_id)
+            ).fetchone()
+
+
+def _decode_item(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["client_turn_ids"] = json.loads(item["client_turn_ids"])
+    item["rejection_reasons"] = json.loads(item["rejection_reasons"])
+    item["raw_item"] = None if item["raw_item"] is None else json.loads(item["raw_item"])
+    return item

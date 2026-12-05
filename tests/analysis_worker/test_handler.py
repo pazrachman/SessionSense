@@ -69,7 +69,7 @@ def test_success_saves_result_with_kept_and_rejected_items(storage, publisher, c
     assert "1 items rejected by the citation check" in finished["reason"]
 
     result = storage.get_json(result_key(job_id))
-    assert result["source"] == "llm" and result["prompt_version"] == "v1"
+    assert result["source"] == "llm" and result["prompt_version"] == "v2"
     assert all(set(f["client_turn_ids"]) <= {"t2", "t4"} for f in result["findings"])
     assert result["rejected"][0]["reasons"] == ["cites therapist turns as client evidence: t1"]
     assert "frustrated" not in caplog.text  # no transcript text in logs
