@@ -1,0 +1,30 @@
+{
+  "metadata": {
+    "transaction_key": "deprecated",
+    "request_id": "00000000-0000-4000-8000-000000000000",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "created": "2026-12-01T10:00:00.000Z",
+    "duration": 41.5,
+    "channels": 1,
+    "models": ["00000000-0000-4000-8000-000000000001"],
+    "model_info": {"00000000-0000-4000-8000-000000000001": {"name": "general-nova-3", "version": "2026-01-01", "arch": "nova-3"}}
+  },
+  "results": {
+    "channels": [
+      {
+        "alternatives": [
+          {"transcript": "Fictional sample transcript for parser tests.", "confidence": 0.98, "words": []}
+        ],
+        "detected_language": "en"
+      }
+    ],
+    "utterances": [
+      {"start": 12.48, "end": 19.2, "confidence": 0.95, "channel": 0, "transcript": "Mostly. The garden club meeting ran long, so I skipped my evening walk.", "words": [], "speaker": 1, "id": "u-2"},
+      {"start": 0.0, "end": 5.36, "confidence": 0.97, "channel": 0, "transcript": "Welcome back, Robin. How did the week with the new schedule go?", "words": [], "speaker": 0, "id": "u-1"},
+      {"start": 5.9, "end": 12.1, "confidence": 0.93, "channel": 0, "transcript": "Better than I expected. I kept to the morning plan on four days.", "words": [], "speaker": 1, "id": "u-1b"},
+      {"start": 19.6, "end": 19.6, "confidence": 0.5, "channel": 0, "transcript": "Mm.", "words": [], "speaker": 0, "id": "u-3"},
+      {"start": 20.1, "end": 21.0, "confidence": 0.4, "channel": 0, "transcript": "   ", "words": [], "speaker": 1, "id": "u-4"},
+      {"start": 21.4, "end": 27.85, "confidence": 0.96, "channel": 0, "transcript": "What made the walk the first thing to go when the evening got busy?", "words": [], "speaker": 0, "id": "u-5"}
+    ]
+  }
+}

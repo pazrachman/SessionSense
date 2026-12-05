@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import shutil
 import tempfile
@@ -130,6 +132,22 @@ class Storage:
     def download_file(self, key: str, path: str | Path) -> None:
         self._call("download", self._client.download_file, self.bucket, validate_key(key), str(path))
 
+    def upload_bytes(self, data: bytes, key: str, content_type: str | None = None) -> None:
+        self.upload_fileobj(io.BytesIO(data), key, content_type)
+
+    def download_bytes(self, key: str) -> bytes:
+        buffer = io.BytesIO()
+        self._call("download", self._client.download_fileobj, self.bucket, validate_key(key), buffer)
+        return buffer.getvalue()
+
+    def put_json(self, key: str, document: Any) -> None:
+        data = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        self.upload_bytes(data, key, "application/json")
+
+    def get_json(self, key: str) -> Any:
+        """Raises ObjectNotFound, StorageError, or ValueError for invalid JSON."""
+        return json.loads(self.download_bytes(key))
+
     def exists(self, key: str) -> bool:
         try:
             self._call("head", self._client.head_object, Bucket=self.bucket, Key=validate_key(key))
@@ -194,6 +212,12 @@ class StorageStub(Storage):
         if not source.is_file():
             raise ObjectNotFound("stub download: object not found")
         shutil.copyfile(source, path)
+
+    def download_bytes(self, key: str) -> bytes:
+        source = self._path(key)
+        if not source.is_file():
+            raise ObjectNotFound("stub download: object not found")
+        return source.read_bytes()
 
     def exists(self, key: str) -> bool:
         return self._path(key).is_file()

@@ -1,4 +1,4 @@
-"""Transcription worker: will turn session audio into a transcript."""
+"""Transcription worker: turns excerpt audio into a diarized transcript (with an S3 cache)."""
 
 from __future__ import annotations
 
@@ -8,19 +8,15 @@ from shared import queues
 from shared.rabbitmq import MessageHandler
 from shared.transcription import create_transcriber
 from shared.worker import WorkerContext, run_worker
+from transcription_worker.handler import TranscriptionJobHandler
 
 logger = logging.getLogger(__name__)
 
 
 def make_handler(ctx: WorkerContext) -> MessageHandler:
     transcriber = create_transcriber(ctx.settings)
-    logger.info("Using transcriber '%s'", transcriber.name)
-
-    def handle(body: bytes) -> None:
-        # Message bodies may contain session data, so only their size is logged.
-        logger.info("Received transcription job (%d bytes); processing not implemented yet", len(body))
-
-    return handle
+    logger.info("Using transcriber '%s' (%s)", transcriber.name, transcriber.cache_identity)
+    return TranscriptionJobHandler(ctx.storage, ctx.publisher, transcriber)
 
 
 def main() -> None:

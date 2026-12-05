@@ -40,7 +40,7 @@ def create_app(
         storage.ensure_bucket()
         if not settings.user_tokens:
             logger.warning("USER_TOKENS is empty: every authenticated request will get 401")
-        consumer = JobEventConsumer(settings, db) if start_consumer else None
+        consumer = JobEventConsumer(settings, db, storage) if start_consumer else None
         if consumer is not None:
             consumer.start()
         logger.info("ready, SQLite database at %s", db.path)

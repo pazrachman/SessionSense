@@ -21,16 +21,16 @@ def event(job_id, stage="transcription", status="running", reason="Transcribing 
         ("analysis", "failed", "LLM quota exceeded"),
     ],
 )
-def test_event_updates_job_status(client, alice, db, stage, status, reason):
+def test_event_updates_job_status(client, alice, db, storage, stage, status, reason):
     job_id = create_job(client, alice, media_item())
-    assert apply_job_event(db, event(job_id, stage, status, reason)) is True
+    assert apply_job_event(db, storage, event(job_id, stage, status, reason)) is True
 
     body = client.get(f"/jobs/{job_id}", headers=alice).json()
     assert (body["stage"], body["status"], body["status_reason"]) == (stage, status, reason)
 
 
-def test_event_for_unknown_job_is_ignored(db):
-    assert apply_job_event(db, event(str(uuid.uuid4()))) is False
+def test_event_for_unknown_job_is_ignored(db, storage):
+    assert apply_job_event(db, storage, event(str(uuid.uuid4()))) is False
 
 
 @pytest.mark.parametrize(
@@ -45,6 +45,6 @@ def test_event_for_unknown_job_is_ignored(db):
         json.dumps(["a", "list"]).encode(),
     ],
 )
-def test_invalid_event_raises(db, body):
+def test_invalid_event_raises(db, storage, body):
     with pytest.raises(InvalidJobEvent):
-        apply_job_event(db, body)
+        apply_job_event(db, storage, body)

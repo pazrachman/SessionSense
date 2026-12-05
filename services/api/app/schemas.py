@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
-from urllib.parse import parse_qs, urlparse
-
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -15,28 +13,19 @@ from pydantic import (
     model_validator,
 )
 
+from app.youtube import video_id
+
 Stage = Literal["media", "transcription", "roles", "analysis"]
 Status = Literal["waiting", "running", "finished", "failed"]
 MediaKind = Literal["full_video", "clip"]
+Role = Literal["therapist", "client"]
 
 MAX_ITEMS_PER_BATCH = 50
-YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
-YOUTUBE_PATH_PREFIXES = ("/shorts/", "/live/", "/embed/")
 
 
 def validate_youtube_url(url: str) -> str:
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("must be an http(s) YouTube URL")
-    if host == "youtu.be" and parsed.path.strip("/"):
-        return url
-    if host in YOUTUBE_HOSTS:
-        if parsed.path == "/watch" and parse_qs(parsed.query).get("v", [""])[0]:
-            return url
-        if any(parsed.path.startswith(p) and len(parsed.path) > len(p) for p in YOUTUBE_PATH_PREFIXES):
-            return url
-    raise ValueError("must be a YouTube video URL (youtube.com/watch?v=... or youtu.be/...)")
+    video_id(url)  # raises ValueError with a user-facing message
+    return url
 
 
 class _Strict(BaseModel):
@@ -138,12 +127,21 @@ class CreateSessionsResponse(BaseModel):
     results: list[ItemResult]
 
 
+class TranscriptionStats(BaseModel):
+    transcriber: str | None
+    provider_calls: int
+    cache_hits: int
+
+
 class JobStatus(BaseModel):
     job_id: str
     stage: Stage
     status: Status
     status_reason: str | None
     updated_at: str
+    transcription: TranscriptionStats | None = None
+    roles_confirmed_at: str | None = None
+    analysis_queued_at: str | None = None
 
 
 class SessionSummary(JobStatus):
@@ -160,6 +158,26 @@ class SessionList(BaseModel):
     sessions: list[SessionSummary]
 
 
+class TranscriptTurn(BaseModel):
+    turn_id: str
+    speaker: str
+    speaker_label: str
+    start: float
+    end: float
+    text: str
+    youtube_link: str
+
+
+class TranscriptResponse(BaseModel):
+    job_id: str
+    stage: Stage
+    status: Status
+    roles_confirmed: bool
+    youtube_url: str
+    start_seconds: float
+    turns: list[TranscriptTurn]
+
+
 class JobEvent(BaseModel):
     """Progress message published by workers on the job.events queue."""
 
@@ -169,3 +187,7 @@ class JobEvent(BaseModel):
     stage: Stage
     status: Status
     reason: str | None = Field(default=None, max_length=1000)
+    # Only on transcription/finished events:
+    transcript_key: str | None = Field(default=None, max_length=512)
+    cache_hit: bool | None = None
+    transcriber: str | None = Field(default=None, max_length=50)

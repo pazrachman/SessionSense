@@ -8,21 +8,30 @@ import re
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, status
+import sqlite3
+from typing import Any
 
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, UploadFile, status
+
+from app.analysis_queue import queue_analysis
 from app.auth import current_user
-from app.db import Database, NewJob, NewTurn
+from app.db import Database, NewJob, NewTurn, utc_now
 from app.schemas import (
     CreateSessionsRequest,
     CreateSessionsResponse,
+    FieldError,
     ItemResult,
     JobStatus,
     MediaItem,
+    Role,
     SessionList,
     SessionSummary,
     TranscriptItem,
+    TranscriptResponse,
+    TranscriptTurn,
     validate_item,
 )
+from app.youtube import youtube_link
 from shared import queues
 from shared.config import Settings
 from shared.publisher import PublishError, RabbitPublisher
@@ -32,6 +41,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ROLE_LABELS = frozenset({"client", "therapist"})
+ANALYSIS_QUEUED_REASON = "Roles confirmed; waiting for analysis."
 ACCEPTED_UPLOAD_TYPES = ("video/", "audio/", "application/octet-stream")
 
 
@@ -69,6 +79,17 @@ def _not_found() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
 
+def _job_fields(row: sqlite3.Row) -> dict[str, Any]:
+    fields = dict(row)
+    if row["source_type"] == "media":
+        fields["transcription"] = {
+            "transcriber": row["transcriber"],
+            "provider_calls": row["provider_calls"],
+            "cache_hits": row["cache_hits"],
+        }
+    return fields
+
+
 def _parse_job_id(job_id: str) -> str:
     try:
         return str(uuid.UUID(job_id))
@@ -90,10 +111,18 @@ def _create_media_job(db: Database, owner: str, index: int, item: MediaItem) -> 
     return ItemResult(index=index, job_id=job_id, stage="media", status="waiting", next_step=reason)
 
 
-def _create_transcript_job(db: Database, owner: str, index: int, item: TranscriptItem) -> ItemResult:
+def _create_transcript_job(
+    db: Database,
+    storage: Storage,
+    publisher: RabbitPublisher,
+    owner: str,
+    index: int,
+    item: TranscriptItem,
+) -> ItemResult:
     job_id = str(uuid.uuid4())
     normalized = [turn.speaker.lower() for turn in item.turns]
     roles_known = set(normalized) <= ROLE_LABELS
+    now = utc_now() if roles_known else None
     if roles_known:
         stage, reason = "analysis", "Transcript received; waiting for analysis."
         next_step = f"Wait for the analysis; follow progress with GET /jobs/{job_id}."
@@ -101,7 +130,7 @@ def _create_transcript_job(db: Database, owner: str, index: int, item: Transcrip
     else:
         unique = list(dict.fromkeys(turn.speaker for turn in item.turns))
         stage, reason = "roles", roles_reason(unique)
-        next_step = "Confirm which speaker is the client and which is the therapist."
+        next_step = f"Confirm which speaker is the client and which is the therapist via POST /jobs/{job_id}/roles."
         speakers = [turn.speaker for turn in item.turns]
 
     db.create_job(
@@ -110,12 +139,27 @@ def _create_transcript_job(db: Database, owner: str, index: int, item: Transcrip
             youtube_url=item.youtube_url, start_seconds=item.start_seconds,
             duration_seconds=item.duration_seconds, media_kind=None,
             stage=stage, status="waiting", status_reason=reason,
+            roles_confirmed_at=now, analysis_queued_at=now,
         ),
         [
-            NewTurn(speaker=speaker, start_seconds=turn.start, end_seconds=turn.end, text=turn.text)
+            NewTurn(speaker=speaker, start_seconds=turn.start, end_seconds=turn.end, text=turn.text,
+                    speaker_label=turn.speaker)
             for speaker, turn in zip(speakers, item.turns, strict=True)
         ],
     )
+
+    if roles_known:
+        try:
+            queue_analysis(db, storage, publisher, job_id)
+        except (StorageError, PublishError) as exc:
+            logger.error("Could not queue transcript job %s for analysis (%s); dropping it",
+                         job_id, type(exc).__name__)
+            db.delete_job(job_id)
+            return ItemResult(
+                index=index,
+                errors=[FieldError(field="item", message="Could not queue this item for analysis")],
+                next_step="Please resubmit this item later.",
+            )
     return ItemResult(index=index, job_id=job_id, stage=stage, status="waiting", next_step=next_step)
 
 
@@ -124,6 +168,8 @@ def create_sessions(
     body: CreateSessionsRequest,
     owner: str = Depends(current_user),
     db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    publisher: RabbitPublisher = Depends(get_publisher),
 ) -> CreateSessionsResponse:
     results: list[ItemResult] = []
     for index, raw in enumerate(body.items):
@@ -135,7 +181,7 @@ def create_sessions(
         elif isinstance(item, MediaItem):
             results.append(_create_media_job(db, owner, index, item))
         else:
-            results.append(_create_transcript_job(db, owner, index, item))
+            results.append(_create_transcript_job(db, storage, publisher, owner, index, item))
 
     created = sum(1 for r in results if r.job_id)
     logger.info("User %s submitted %d items: %d created, %d invalid",
@@ -145,7 +191,7 @@ def create_sessions(
 
 @router.get("/sessions", response_model=SessionList)
 def list_sessions(owner: str = Depends(current_user), db: Database = Depends(get_db)) -> SessionList:
-    return SessionList(sessions=[SessionSummary(**dict(row)) for row in db.list_jobs(owner)])
+    return SessionList(sessions=[SessionSummary(**_job_fields(row)) for row in db.list_jobs(owner)])
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatus)
@@ -153,7 +199,96 @@ def get_job(job_id: str, owner: str = Depends(current_user), db: Database = Depe
     row = db.get_job(_parse_job_id(job_id), owner)
     if row is None:
         raise _not_found()
-    return JobStatus(**dict(row))
+    return JobStatus(**_job_fields(row))
+
+
+@router.get("/jobs/{job_id}/transcript", response_model=TranscriptResponse)
+def get_transcript(
+    job_id: str, owner: str = Depends(current_user), db: Database = Depends(get_db)
+) -> TranscriptResponse:
+    job = db.get_job(_parse_job_id(job_id), owner)
+    if job is None:
+        raise _not_found()
+    turns = db.list_turns(job["job_id"])
+    if not turns:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Transcript not ready yet")
+    return TranscriptResponse(
+        job_id=job["job_id"],
+        stage=job["stage"],
+        status=job["status"],
+        roles_confirmed=job["roles_confirmed_at"] is not None,
+        youtube_url=job["youtube_url"],
+        start_seconds=job["start_seconds"],
+        turns=[
+            TranscriptTurn(
+                turn_id=t["turn_id"], speaker=t["speaker"], speaker_label=t["speaker_label"],
+                start=t["start_seconds"], end=t["end_seconds"], text=t["text"],
+                youtube_link=youtube_link(job["youtube_url"], job["start_seconds"] + t["start_seconds"]),
+            )
+            for t in turns
+        ],
+    )
+
+
+def _roles_errors(labels: list[str], mapping: dict[str, str]) -> list[FieldError]:
+    errors = [FieldError(field=label, message="speaker is not mapped to a role")
+              for label in labels if label not in mapping]
+    errors += [FieldError(field=key, message="unknown speaker label for this transcript")
+               for key in mapping if key not in labels]
+    used = {mapping[label] for label in labels if label in mapping}
+    errors += [FieldError(field="roles", message=f"no speaker is mapped to '{role}'")
+               for role in ("therapist", "client") if role not in used]
+    return errors
+
+
+@router.post("/jobs/{job_id}/roles", response_model=JobStatus)
+def confirm_roles(
+    job_id: str,
+    mapping: dict[str, Role] = Body(
+        ..., examples=[{"Speaker 0": "therapist", "Speaker 1": "client"}],
+        description="Every speaker label in the transcript mapped to 'therapist' or 'client'.",
+    ),
+    owner: str = Depends(current_user),
+    db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    publisher: RabbitPublisher = Depends(get_publisher),
+) -> JobStatus:
+    job_id = _parse_job_id(job_id)
+    job = db.get_job(job_id, owner)
+    if job is None:
+        raise _not_found()
+    confirmable = (job["stage"], job["status"]) == ("roles", "waiting") or (
+        job["stage"] == "analysis" and job["status"] in ("finished", "failed")
+    )
+    if not confirmable:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Roles can be confirmed when the job waits for roles, or after analysis has finished "
+            f"or failed (job is {job['stage']}/{job['status']})",
+        )
+    labels = db.speaker_labels(job_id)
+    if not labels:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Transcript not ready yet")
+    errors = _roles_errors(labels, mapping)
+    if errors:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, [e.model_dump() for e in errors])
+
+    snapshot = db.confirm_roles(job_id, owner, mapping, ANALYSIS_QUEUED_REASON)
+    if snapshot is None:  # state changed since we read it
+        raise HTTPException(status.HTTP_409_CONFLICT, "The job changed; reload it and try again")
+    try:
+        queue_analysis(db, storage, publisher, job_id)
+    except (StorageError, PublishError) as exc:
+        logger.error("Could not queue job %s for analysis (%s); roles rolled back", job_id, type(exc).__name__)
+        db.restore_roles(snapshot)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Could not queue the analysis, please retry later"
+        ) from None
+
+    logger.info("User %s confirmed roles for job %s", owner, job_id)
+    row = db.get_job(job_id, owner)
+    assert row is not None
+    return JobStatus(**_job_fields(row))
 
 
 def _safe_filename(name: str | None) -> str:
@@ -239,4 +374,4 @@ def upload_media(
     logger.info("Media for job %s stored (%d bytes) and queued", job_id, size)
     row = db.get_job(job_id, owner)
     assert row is not None
-    return JobStatus(**dict(row))
+    return JobStatus(**_job_fields(row))
