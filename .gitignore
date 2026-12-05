@@ -4,3 +4,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 data/
+
+# Session transcripts stay out of git and the ZIP (assignment rule)
+samples/*.json
+samples/*.mp4
+samples/*.m4a
+samples/*.mp3
+samples/*.webm

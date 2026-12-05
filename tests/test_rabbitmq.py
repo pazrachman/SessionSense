@@ -132,3 +132,24 @@ def test_consume_rejects_messages_whose_handler_fails():
     consume(channel, "jobs", handler)
     assert channel.nacked == [(7, False)]
     assert channel.acked == [8]
+
+
+class CancellableChannel(FakeChannel):
+    cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def test_consume_stops_when_stop_event_is_set():
+    import threading
+
+    stop = threading.Event()
+    channel = CancellableChannel([_delivery(1), _delivery(2), _delivery(3)])
+
+    def handler(body):
+        stop.set()
+
+    consume(channel, "jobs", handler, stop_event=stop)
+    assert channel.acked == [1]
+    assert channel.cancelled

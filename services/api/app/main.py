@@ -1,38 +1,67 @@
-"""SessionSense HTTP API."""
+"""SessionSense HTTP API.
+
+Run with ``uvicorn app.main:build_app --factory``; tests call ``create_app``
+with their own settings and publisher.
+"""
 
 from __future__ import annotations
 
 import logging
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
 
+from app.db import Database
+from app.events import JobEventConsumer
+from app.routes import router
 from shared.config import Settings
 from shared.logging_setup import setup_logging
+from shared.publisher import RabbitPublisher
 
-settings = Settings.from_env()
-setup_logging("api", settings.log_level, settings.secret_values())
 logger = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    logger.info("Starting with settings: %s", settings.describe())
-    # Make sure the SQLite file can be created on the mounted volume.
-    db_path = Path(settings.database_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    sqlite3.connect(db_path).close()
-    logger.info("ready, SQLite database at %s", db_path)
-    yield
-    logger.info("Shutting down")
+def create_app(
+    settings: Settings,
+    publisher: RabbitPublisher | None = None,
+    start_consumer: bool = True,
+) -> FastAPI:
+    db = Database(settings.database_path)
+    publisher = publisher if publisher is not None else RabbitPublisher(settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        logger.info("Starting with settings: %s", settings.describe())
+        db.init_schema()
+        if not settings.user_tokens:
+            logger.warning("USER_TOKENS is empty: every authenticated request will get 401")
+        consumer = JobEventConsumer(settings, db) if start_consumer else None
+        if consumer is not None:
+            consumer.start()
+        logger.info("ready, SQLite database at %s", db.path)
+        try:
+            yield
+        finally:
+            logger.info("Shutting down")
+            if consumer is not None:
+                consumer.stop()
+            publisher.close()
+
+    app = FastAPI(title="SessionSense API", version="0.2.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.publisher = publisher
+    app.include_router(router)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
 
 
-app = FastAPI(title="SessionSense API", version="0.1.0", lifespan=lifespan)
-
-
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def build_app() -> FastAPI:
+    settings = Settings.from_env()
+    setup_logging("api", settings.log_level, settings.secret_values())
+    return create_app(settings)

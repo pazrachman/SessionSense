@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -102,15 +103,20 @@ def consume(
     *,
     on_tick: Callable[[], None] | None = None,
     inactivity_timeout: float = 5.0,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    """Consume messages forever, one at a time.
+    """Consume messages one at a time until ``stop_event`` is set (forever if None).
 
     Messages are acked when ``handler`` returns and rejected (not requeued) when
     it raises. ``on_tick`` runs on every loop iteration, including idle ones,
-    which lets workers refresh a liveness heartbeat.
+    which lets workers refresh a liveness heartbeat. ``stop_event`` is checked
+    at least every ``inactivity_timeout`` seconds.
     """
     channel.basic_qos(prefetch_count=1)
     for method, _properties, body in channel.consume(queue, inactivity_timeout=inactivity_timeout):
+        if stop_event is not None and stop_event.is_set():
+            channel.cancel()  # unacked deliveries go back to the queue
+            return
         if on_tick is not None:
             on_tick()
         if method is None:  # inactivity timeout, no message

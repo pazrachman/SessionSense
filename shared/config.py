@@ -7,12 +7,45 @@ Settings object can be logged safely.
 from __future__ import annotations
 
 import os
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 
 VALID_TRANSCRIBERS = frozenset({"stub", "deepgram"})
 VALID_ANALYZERS = frozenset({"stub", "llm"})
 VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MiB: a full session video
+DEFAULT_UPLOAD_DIR = str(Path(tempfile.gettempdir()) / "sessionsense-uploads")
+
+UserTokens = tuple[tuple[str, str], ...]
+
+
+def parse_user_tokens(raw: str) -> UserTokens:
+    """Parse USER_TOKENS="alice:<token>,bob:<token>" into (user, token) pairs.
+
+    Error messages name users only, never tokens.
+    """
+    pairs: list[tuple[str, str]] = []
+    users: set[str] = set()
+    tokens: set[str] = set()
+    for position, entry in enumerate(raw.split(","), start=1):
+        entry = entry.strip()
+        if not entry:
+            continue
+        user, sep, token = entry.partition(":")
+        user, token = user.strip(), token.strip()
+        if not sep or not user or not token:
+            raise ValueError(f"USER_TOKENS entry {position} must look like 'user:token'")
+        if user in users:
+            raise ValueError(f"USER_TOKENS lists user {user!r} more than once")
+        if token in tokens:
+            raise ValueError(f"USER_TOKENS gives user {user!r} a token that is already in use")
+        users.add(user)
+        tokens.add(token)
+        pairs.append((user, token))
+    return tuple(pairs)
 
 
 def _secret(default: str = "") -> str:
@@ -45,6 +78,11 @@ class Settings:
 
     worker_heartbeat_file: str = "/tmp/worker.heartbeat"
 
+    # API only
+    user_tokens: UserTokens = field(default=(), repr=False, metadata={"secret": True})
+    upload_dir: str = DEFAULT_UPLOAD_DIR
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
+
     def __post_init__(self) -> None:
         if self.transcriber not in VALID_TRANSCRIBERS:
             raise ValueError(
@@ -58,6 +96,8 @@ class Settings:
             raise ValueError(
                 f"LOG_LEVEL must be one of {sorted(VALID_LOG_LEVELS)}, got {self.log_level!r}"
             )
+        if self.max_upload_bytes <= 0:
+            raise ValueError("MAX_UPLOAD_BYTES must be a positive integer")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -69,16 +109,17 @@ class Settings:
             value = env.get(name, "").strip()
             return value if value else default
 
-        port_raw = get("RABBITMQ_PORT", str(defaults.rabbitmq_port))
-        try:
-            port = int(port_raw)
-        except ValueError:
-            raise ValueError(f"RABBITMQ_PORT must be an integer, got {port_raw!r}") from None
+        def get_int(name: str, default: int) -> int:
+            raw = get(name, str(default))
+            try:
+                return int(raw)
+            except ValueError:
+                raise ValueError(f"{name} must be an integer, got {raw!r}") from None
 
         return cls(
             log_level=get("LOG_LEVEL", defaults.log_level).upper(),
             rabbitmq_host=get("RABBITMQ_HOST", defaults.rabbitmq_host),
-            rabbitmq_port=port,
+            rabbitmq_port=get_int("RABBITMQ_PORT", defaults.rabbitmq_port),
             rabbitmq_user=get("RABBITMQ_USER", defaults.rabbitmq_user),
             rabbitmq_password=get("RABBITMQ_PASSWORD", defaults.rabbitmq_password),
             rabbitmq_vhost=get("RABBITMQ_VHOST", defaults.rabbitmq_vhost),
@@ -93,15 +134,26 @@ class Settings:
             llm_api_key=get("LLM_API_KEY", defaults.llm_api_key),
             llm_model=get("LLM_MODEL", defaults.llm_model),
             worker_heartbeat_file=get("WORKER_HEARTBEAT_FILE", defaults.worker_heartbeat_file),
+            user_tokens=parse_user_tokens(env.get("USER_TOKENS", "")),
+            upload_dir=get("UPLOAD_DIR", defaults.upload_dir),
+            max_upload_bytes=get_int("MAX_UPLOAD_BYTES", defaults.max_upload_bytes),
         )
 
     def secret_values(self) -> list[str]:
-        """Return the non-empty secret values, e.g. for log redaction."""
-        return [
-            getattr(self, f.name)
-            for f in fields(self)
-            if f.metadata.get("secret") and getattr(self, f.name)
-        ]
+        """Return the non-empty secret values, e.g. for log redaction.
+
+        Each user token is returned on its own so it is masked wherever it appears.
+        """
+        values: list[str] = []
+        for f in fields(self):
+            if not f.metadata.get("secret"):
+                continue
+            value = getattr(self, f.name)
+            if f.name == "user_tokens":
+                values.extend(token for _user, token in value)
+            elif value:
+                values.append(value)
+        return values
 
     def describe(self) -> dict[str, object]:
         """A log-safe view: secrets are replaced by '<set>' or '<empty>'."""
