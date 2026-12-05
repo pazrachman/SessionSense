@@ -17,7 +17,7 @@ def event(job_id, stage="transcription", status="running", reason="Transcribing 
         ("media", "running", "Downloading"),
         ("transcription", "running", None),
         ("roles", "waiting", "Confirm speaker roles"),
-        ("analysis", "finished", "Done"),
+        ("analysis", "running", "Analyzing"),
         ("analysis", "failed", "LLM quota exceeded"),
     ],
 )

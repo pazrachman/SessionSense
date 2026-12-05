@@ -133,6 +133,12 @@ class TranscriptionStats(BaseModel):
     cache_hits: int
 
 
+class AnalysisStats(BaseModel):
+    analyzer: str | None
+    llm_calls: int
+    cache_hits: int
+
+
 class JobStatus(BaseModel):
     job_id: str
     stage: Stage
@@ -140,6 +146,7 @@ class JobStatus(BaseModel):
     status_reason: str | None
     updated_at: str
     transcription: TranscriptionStats | None = None
+    analysis: AnalysisStats | None = None
     roles_confirmed_at: str | None = None
     analysis_queued_at: str | None = None
 
@@ -178,6 +185,53 @@ class TranscriptResponse(BaseModel):
     turns: list[TranscriptTurn]
 
 
+class Evidence(BaseModel):
+    """Built from stored turns, never from model text."""
+
+    turn_id: str
+    speaker: str
+    start: float
+    end: float
+    quote: str
+    youtube_link: str
+
+
+class FindingOut(BaseModel):
+    feeling: str
+    explanation: str
+    evidence: list[Evidence]
+
+
+class TopicOut(BaseModel):
+    topic: str
+    feelings_over_time: list[str]
+    findings: list[FindingOut]
+
+
+class QuestionOut(BaseModel):
+    question: str
+    reason: str
+    evidence: list[Evidence]
+
+
+class RejectedOut(BaseModel):
+    kind: Literal["finding", "question"]
+    reasons: list[str]
+    item: Any
+
+
+class AnalysisResultResponse(BaseModel):
+    job_id: str
+    analyzer: str | None
+    model: str | None
+    prompt_version: str | None
+    insufficient_evidence: bool
+    analysis: AnalysisStats
+    topics: list[TopicOut]
+    follow_up_questions: list[QuestionOut]
+    rejected: list[RejectedOut]
+
+
 class JobEvent(BaseModel):
     """Progress message published by workers on the job.events queue."""
 
@@ -191,3 +245,7 @@ class JobEvent(BaseModel):
     transcript_key: str | None = Field(default=None, max_length=512)
     cache_hit: bool | None = None
     transcriber: str | None = Field(default=None, max_length=50)
+    # Only on analysis events:
+    result_key: str | None = Field(default=None, max_length=512)
+    analyzer: str | None = Field(default=None, max_length=50)
+    llm_calls: int | None = Field(default=None, ge=0, le=100)

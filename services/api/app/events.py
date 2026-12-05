@@ -9,9 +9,10 @@ import threading
 from pika.exceptions import AMQPError
 from pydantic import ValidationError
 
-from app.db import Database, NewTurn
+from app.db import Database, NewAnalysisItem, NewTurn
 from app.schemas import JobEvent
 from shared import queues
+from shared.citations import CheckedAnalysis
 from shared.config import Settings
 from shared.rabbitmq import connect_with_retry, consume, declare_queues
 from shared.storage import ObjectNotFound, Storage, StorageError
@@ -42,6 +43,10 @@ def apply_job_event(db: Database, storage: Storage, body: bytes) -> bool:
 
     if event.stage == "transcription" and event.status == "finished":
         return _apply_transcription(db, storage, event)
+    if event.stage == "analysis" and event.status == "finished":
+        return _apply_analysis(db, storage, event)
+    if event.stage == "analysis" and event.llm_calls:
+        db.add_llm_calls(event.job_id, event.llm_calls)  # calls made by a failed run still count
 
     if not db.update_state(event.job_id, event.stage, event.status, event.reason):
         logger.warning("Ignoring event for unknown job %s", event.job_id)
@@ -93,6 +98,70 @@ def _apply_transcription(db: Database, storage: Storage, event: JobEvent) -> boo
             "Job %s transcript stored: %d turns, waiting for role confirmation (cache_hit=%s)",
             event.job_id, len(transcript.turns), bool(event.cache_hit),
         )
+    return applied
+
+
+def _analysis_items(checked: CheckedAnalysis) -> list[NewAnalysisItem]:
+    items = [
+        NewAnalysisItem(f"f{i}", "finding", "kept", topic=f["topic"], feeling=f["feeling"],
+                        text=f["explanation"], client_turn_ids=f["client_turn_ids"])
+        for i, f in enumerate(checked.findings, start=1)
+    ]
+    items += [
+        NewAnalysisItem(f"q{i}", "question", "kept", text=q["question"], reason=q.get("reason", ""),
+                        client_turn_ids=q["client_turn_ids"])
+        for i, q in enumerate(checked.follow_up_questions, start=1)
+    ]
+    items += [
+        NewAnalysisItem(f"r{i}", r.get("kind", "finding"), "rejected",
+                        rejection_reasons=r.get("reasons", []), raw_item=r.get("item"))
+        for i, r in enumerate(checked.rejected, start=1)
+    ]
+    return items
+
+
+def _fail_analysis(db: Database, job_id: str, reason: str) -> bool:
+    logger.warning("Analysis result of job %s rejected: %s", job_id, reason)
+    return db.update_state(job_id, "analysis", "failed", reason)
+
+
+def _apply_analysis(db: Database, storage: Storage, event: JobEvent) -> bool:
+    job = db.get_job_any_owner(event.job_id)
+    if job is None:
+        logger.warning("Ignoring event for unknown job %s", event.job_id)
+        return False
+    if job["stage"] != "analysis" or job["status"] not in ("waiting", "running"):
+        logger.warning("Ignoring stale analysis result for job %s (%s/%s)",
+                       event.job_id, job["stage"], job["status"])
+        return False
+    if not event.result_key:
+        return _fail_analysis(db, event.job_id, "Analysis finished without a result")
+    try:
+        document = storage.get_json(event.result_key)
+        checked = CheckedAnalysis.from_dict(document)
+    except ObjectNotFound:
+        return _fail_analysis(db, event.job_id, "Result file not found in storage")
+    except StorageError:
+        return _fail_analysis(db, event.job_id, "Could not load the result from storage")
+    except ValueError:
+        return _fail_analysis(db, event.job_id, "Result file is invalid")
+
+    applied = db.apply_analysis(
+        event.job_id,
+        result_key=event.result_key,
+        analyzer=event.analyzer or document.get("analyzer"),
+        model=document.get("model"),
+        prompt_version=document.get("prompt_version"),
+        cache_hit=bool(event.cache_hit),
+        llm_calls=event.llm_calls or 0,
+        insufficient_evidence=checked.insufficient_evidence,
+        items=_analysis_items(checked),
+        reason=event.reason or "Analysis finished.",
+    )
+    if applied:
+        logger.info("Job %s analysis stored: %d findings, %d questions, %d rejected (cache_hit=%s)",
+                    event.job_id, len(checked.findings), len(checked.follow_up_questions),
+                    len(checked.rejected), bool(event.cache_hit))
     return applied
 
 

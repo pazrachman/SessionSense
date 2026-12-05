@@ -11,3 +11,7 @@ samples/*.mp4
 samples/*.m4a
 samples/*.mp3
 samples/*.webm
+
+# Local Claude Code settings and notes stay out of the repo
+.claude/
+CLAUDE.md

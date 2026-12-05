@@ -74,7 +74,8 @@ class Settings:
     deepgram_api_key: str = _secret()
     analyzer: str = "stub"
     llm_api_key: str = _secret()
-    llm_model: str = ""
+    llm_model: str = "google/gemini-2.5-flash-lite"
+    llm_max_tokens: int = 2000
 
     worker_heartbeat_file: str = "/tmp/worker.heartbeat"
 
@@ -95,6 +96,8 @@ class Settings:
             raise ValueError(
                 f"LOG_LEVEL must be one of {sorted(VALID_LOG_LEVELS)}, got {self.log_level!r}"
             )
+        if self.llm_max_tokens <= 0:
+            raise ValueError("LLM_MAX_TOKENS must be a positive integer")
         if self.max_upload_bytes <= 0:
             raise ValueError("MAX_UPLOAD_BYTES must be a positive integer")
 
@@ -134,6 +137,7 @@ class Settings:
             analyzer=get("ANALYZER", defaults.analyzer).lower(),
             llm_api_key=get("LLM_API_KEY", defaults.llm_api_key),
             llm_model=get("LLM_MODEL", defaults.llm_model),
+            llm_max_tokens=get_int("LLM_MAX_TOKENS", defaults.llm_max_tokens),
             worker_heartbeat_file=get("WORKER_HEARTBEAT_FILE", defaults.worker_heartbeat_file),
             user_tokens=parse_user_tokens(env.get("USER_TOKENS", "")),
             max_upload_bytes=get_int("MAX_UPLOAD_BYTES", defaults.max_upload_bytes),

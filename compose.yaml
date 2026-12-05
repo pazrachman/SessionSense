@@ -19,7 +19,8 @@ x-app-environment: &app-environment
   DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
   ANALYZER: ${ANALYZER:-stub}
   LLM_API_KEY: ${LLM_API_KEY:-}
-  LLM_MODEL: ${LLM_MODEL:-}
+  LLM_MODEL: ${LLM_MODEL:-google/gemini-2.5-flash-lite}
+  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2000}
 
 # Workers refresh a heartbeat file every few seconds while consuming.
 x-worker-healthcheck: &worker-healthcheck

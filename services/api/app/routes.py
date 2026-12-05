@@ -17,7 +17,14 @@ from app.analysis_queue import queue_analysis
 from app.auth import current_user
 from app.db import Database, NewJob, NewTurn, utc_now
 from app.schemas import (
+    AnalysisResultResponse,
+    AnalysisStats,
     CreateSessionsRequest,
+    Evidence,
+    FindingOut,
+    QuestionOut,
+    RejectedOut,
+    TopicOut,
     CreateSessionsResponse,
     FieldError,
     ItemResult,
@@ -87,7 +94,14 @@ def _job_fields(row: sqlite3.Row) -> dict[str, Any]:
             "provider_calls": row["provider_calls"],
             "cache_hits": row["cache_hits"],
         }
+    if row["analysis_queued_at"] is not None:
+        fields["analysis"] = _analysis_stats(row)
     return fields
+
+
+def _analysis_stats(row: sqlite3.Row) -> dict[str, Any]:
+    return {"analyzer": row["analyzer"], "llm_calls": row["llm_calls"],
+            "cache_hits": row["analysis_cache_hits"]}
 
 
 def _parse_job_id(job_id: str) -> str:
@@ -227,6 +241,73 @@ def get_transcript(
             )
             for t in turns
         ],
+    )
+
+
+def _feelings_over_time(feelings: list[str]) -> list[str]:
+    """Feelings in time order, collapsing consecutive repeats (frustration, relief, ...)."""
+    sequence: list[str] = []
+    for feeling in feelings:
+        if not sequence or sequence[-1] != feeling:
+            sequence.append(feeling)
+    return sequence
+
+
+@router.get("/jobs/{job_id}/result", response_model=AnalysisResultResponse)
+def get_result(
+    job_id: str, owner: str = Depends(current_user), db: Database = Depends(get_db)
+) -> AnalysisResultResponse:
+    job = db.get_job(_parse_job_id(job_id), owner)
+    if job is None:
+        raise _not_found()
+    if (job["stage"], job["status"]) != ("analysis", "finished"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"Analysis not ready (job is {job['stage']}/{job['status']})"
+        )
+
+    turns = {t["turn_id"]: t for t in db.list_turns(job["job_id"])}
+
+    def evidence(turn_ids: list[str]) -> list[Evidence]:
+        # Quotes, speakers and times come from the stored turns, never from model text.
+        return [
+            Evidence(
+                turn_id=turn_id, speaker=turns[turn_id]["speaker"],
+                start=turns[turn_id]["start_seconds"], end=turns[turn_id]["end_seconds"],
+                quote=turns[turn_id]["text"],
+                youtube_link=youtube_link(job["youtube_url"], job["start_seconds"] + turns[turn_id]["start_seconds"]),
+            )
+            for turn_id in turn_ids if turn_id in turns
+        ]
+
+    def first_start(items: list[Evidence]) -> float:
+        return min((e.start for e in items), default=float("inf"))
+
+    items = db.list_analysis_items(job["job_id"])
+    by_topic: dict[str, list[tuple[float, int, FindingOut]]] = {}
+    questions, rejected = [], []
+    for item in items:
+        if item["status"] == "rejected":
+            rejected.append(RejectedOut(kind=item["kind"], reasons=item["rejection_reasons"], item=item["raw_item"]))
+            continue
+        cited = evidence(item["client_turn_ids"])
+        if item["kind"] == "finding":
+            finding = FindingOut(feeling=item["feeling"] or "unclear", explanation=item["text"] or "", evidence=cited)
+            by_topic.setdefault(item["topic"], []).append((first_start(cited), item["position"], finding))
+        else:
+            questions.append(QuestionOut(question=item["text"] or "", reason=item["reason"] or "", evidence=cited))
+
+    topics = []
+    for topic, entries in sorted(by_topic.items(), key=lambda kv: min(e[:2] for e in kv[1])):
+        entries.sort(key=lambda e: e[:2])  # by time, so changes of feeling stay visible
+        findings = [entry[2] for entry in entries]
+        topics.append(TopicOut(topic=topic, feelings_over_time=_feelings_over_time([f.feeling for f in findings]),
+                               findings=findings))
+
+    return AnalysisResultResponse(
+        job_id=job["job_id"], analyzer=job["analyzer"], model=job["analysis_model"],
+        prompt_version=job["prompt_version"], insufficient_evidence=bool(job["insufficient_evidence"]),
+        analysis=AnalysisStats(**_analysis_stats(job)), topics=topics,
+        follow_up_questions=questions, rejected=rejected,
     )
 
 

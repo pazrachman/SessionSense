@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -30,6 +31,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     cache_hits         INTEGER NOT NULL DEFAULT 0,
     roles_confirmed_at TEXT,
     analysis_queued_at TEXT,
+    result_key         TEXT,  -- S3 key of the latest analysis result
+    analyzer           TEXT,
+    analysis_model     TEXT,
+    prompt_version     TEXT,
+    llm_calls          INTEGER NOT NULL DEFAULT 0,
+    analysis_cache_hits INTEGER NOT NULL DEFAULT 0,
+    insufficient_evidence INTEGER,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -47,6 +55,25 @@ CREATE TABLE IF NOT EXISTS turns (
     PRIMARY KEY (job_id, turn_id)
 );
 CREATE INDEX IF NOT EXISTS idx_turns_job ON turns (job_id);
+
+-- Items of the latest analysis: kept findings/questions and rejected items.
+CREATE TABLE IF NOT EXISTS analysis_items (
+    job_id            TEXT NOT NULL REFERENCES jobs (job_id) ON DELETE CASCADE,
+    item_id           TEXT NOT NULL,  -- f1.. kept findings, q1.. kept questions, r1.. rejected
+    kind              TEXT NOT NULL CHECK (kind IN ('finding', 'question')),
+    status            TEXT NOT NULL CHECK (status IN ('kept', 'rejected')),
+    position          INTEGER NOT NULL,
+    topic             TEXT,
+    feeling           TEXT,
+    text              TEXT,  -- explanation (finding) or question
+    reason            TEXT,  -- why the question is worth asking
+    client_turn_ids   TEXT NOT NULL DEFAULT '[]',  -- JSON list
+    rejection_reasons TEXT NOT NULL DEFAULT '[]',  -- JSON list
+    raw_item          TEXT,  -- the model's original item (rejected items only)
+    PRIMARY KEY (job_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_items_job ON analysis_items (job_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_items_topic ON analysis_items (topic, status);
 """
 
 # Columns added after the first release: (table, column, definition). Applied to
@@ -59,12 +86,21 @@ MIGRATIONS = (
     ("jobs", "roles_confirmed_at", "TEXT"),
     ("jobs", "analysis_queued_at", "TEXT"),
     ("turns", "speaker_label", "TEXT"),
+    ("jobs", "result_key", "TEXT"),
+    ("jobs", "analyzer", "TEXT"),
+    ("jobs", "analysis_model", "TEXT"),
+    ("jobs", "prompt_version", "TEXT"),
+    ("jobs", "llm_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "analysis_cache_hits", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "insufficient_evidence", "INTEGER"),
 )
 
 JOB_COLUMNS = (
     "job_id, owner, title, source_type, youtube_url, start_seconds, duration_seconds, "
     "media_kind, media_uri, stage, status, status_reason, transcript_key, transcriber, "
-    "provider_calls, cache_hits, roles_confirmed_at, analysis_queued_at, created_at, updated_at"
+    "provider_calls, cache_hits, roles_confirmed_at, analysis_queued_at, result_key, analyzer, "
+    "analysis_model, prompt_version, llm_calls, analysis_cache_hits, insufficient_evidence, "
+    "created_at, updated_at"
 )
 TURN_COLUMNS = (
     "turn_id, speaker, COALESCE(speaker_label, speaker) AS speaker_label, "
@@ -105,6 +141,20 @@ class NewTurn:
     end_seconds: float
     text: str
     speaker_label: str | None = None  # defaults to speaker
+
+
+@dataclass(frozen=True)
+class NewAnalysisItem:
+    item_id: str
+    kind: str  # finding | question
+    status: str  # kept | rejected
+    topic: str | None = None
+    feeling: str | None = None
+    text: str | None = None
+    reason: str | None = None
+    client_turn_ids: Sequence[str] = ()
+    rejection_reasons: Sequence[str] = ()
+    raw_item: Any = None
 
 
 @dataclass(frozen=True)
@@ -331,3 +381,67 @@ class Database:
                 "UPDATE turns SET speaker = ? WHERE job_id = ? AND turn_id = ?",
                 [(speaker, snapshot.job_id, turn_id) for turn_id, speaker in snapshot.speakers.items()],
             )
+
+    # ---- analysis results -----------------------------------------------
+
+    def apply_analysis(
+        self,
+        job_id: str,
+        *,
+        result_key: str,
+        analyzer: str | None,
+        model: str | None,
+        prompt_version: str | None,
+        cache_hit: bool,
+        llm_calls: int,
+        insufficient_evidence: bool,
+        items: Sequence[NewAnalysisItem],
+        reason: str,
+    ) -> bool:
+        """Store a finished analysis. Only applies while analysis is waiting or running,
+        so a stale result cannot replace a newer run. Returns False if not applied."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE jobs SET status = 'finished', status_reason = ?, result_key = ?, analyzer = ?, "
+                "analysis_model = ?, prompt_version = ?, llm_calls = llm_calls + ?, "
+                "analysis_cache_hits = analysis_cache_hits + ?, insufficient_evidence = ?, updated_at = ? "
+                "WHERE job_id = ? AND stage = 'analysis' AND status IN ('waiting', 'running')",
+                (reason, result_key, analyzer, model, prompt_version, llm_calls, 1 if cache_hit else 0,
+                 int(insufficient_evidence), utc_now(), job_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute("DELETE FROM analysis_items WHERE job_id = ?", (job_id,))
+            conn.executemany(
+                "INSERT INTO analysis_items (job_id, item_id, kind, status, position, topic, feeling, "
+                "text, reason, client_turn_ids, rejection_reasons, raw_item) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (job_id, i.item_id, i.kind, i.status, position, i.topic, i.feeling, i.text, i.reason,
+                     json.dumps(list(i.client_turn_ids)), json.dumps(list(i.rejection_reasons)),
+                     None if i.raw_item is None else json.dumps(i.raw_item, ensure_ascii=False))
+                    for position, i in enumerate(items, start=1)
+                ],
+            )
+            return True
+
+    def add_llm_calls(self, job_id: str, calls: int) -> None:
+        if calls:
+            with self.transaction() as conn:
+                conn.execute("UPDATE jobs SET llm_calls = llm_calls + ? WHERE job_id = ?", (calls, job_id))
+
+    def list_analysis_items(self, job_id: str) -> list[dict[str, Any]]:
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT item_id, kind, status, position, topic, feeling, text, reason, client_turn_ids, "
+                "rejection_reasons, raw_item FROM analysis_items WHERE job_id = ? ORDER BY position",
+                (job_id,),
+            ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["client_turn_ids"] = json.loads(item["client_turn_ids"])
+            item["rejection_reasons"] = json.loads(item["rejection_reasons"])
+            item["raw_item"] = None if item["raw_item"] is None else json.loads(item["raw_item"])
+            items.append(item)
+        return items

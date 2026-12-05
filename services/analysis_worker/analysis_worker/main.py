@@ -1,9 +1,10 @@
-"""Analysis worker: will produce a structured review of a session transcript."""
+"""Analysis worker: finds topics, feelings and follow-up questions with citation checks."""
 
 from __future__ import annotations
 
 import logging
 
+from analysis_worker.handler import AnalysisJobHandler
 from shared import queues
 from shared.analysis import create_analyzer
 from shared.rabbitmq import MessageHandler
@@ -14,13 +15,8 @@ logger = logging.getLogger(__name__)
 
 def make_handler(ctx: WorkerContext) -> MessageHandler:
     analyzer = create_analyzer(ctx.settings)
-    logger.info("Using analyzer '%s'", analyzer.name)
-
-    def handle(body: bytes) -> None:
-        # Message bodies may contain session data, so only their size is logged.
-        logger.info("Received analysis job (%d bytes); processing not implemented yet", len(body))
-
-    return handle
+    logger.info("Using analyzer '%s' (%s)", analyzer.name, analyzer.cache_identity)
+    return AnalysisJobHandler(ctx.storage, ctx.publisher, analyzer)
 
 
 def main() -> None:

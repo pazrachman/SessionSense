@@ -1,6 +1,6 @@
 import pytest
 
-from shared.analysis import Analyzer, AnalyzerStub, LLMAnalyzer, create_analyzer
+from shared.analysis import Analyzer, AnalyzerStub, OpenRouterAnalyzer, create_analyzer
 from shared.config import Settings
 from shared.transcription import (
     DeepgramTranscriber,
@@ -50,20 +50,15 @@ def test_transcript_from_dict_rejects_malformed(data):
         Transcript.from_dict(data)
 
 
-def test_default_analyzer_is_stub_and_returns_fixed_data():
+def test_default_analyzer_is_stub():
     analyzer = create_analyzer(Settings())
     assert isinstance(analyzer, AnalyzerStub) and isinstance(analyzer, Analyzer)
-    result = analyzer.analyze("any text")
-    assert result.summary and result.themes
 
 
 def test_llm_analyzer_requires_key():
     with pytest.raises(ValueError):
         create_analyzer(Settings(analyzer="llm"))
-    analyzer = create_analyzer(Settings(analyzer="llm", llm_api_key="llm-key-123"))
-    assert isinstance(analyzer, LLMAnalyzer)
-    with pytest.raises(NotImplementedError):
-        analyzer.analyze("text")
+    assert isinstance(create_analyzer(Settings(analyzer="llm", llm_api_key="llm-key-123")), OpenRouterAnalyzer)
 
 
 def test_missing_key_error_does_not_contain_other_secrets():

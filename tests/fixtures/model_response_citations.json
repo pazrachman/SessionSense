@@ -1,0 +1,25 @@
+{
+  "_comment": "Prepared (fictional) model response for the local citation test. Session turns: t1 therapist, t2 client, t3 therapist, t4 client.",
+  "findings": [
+    {
+      "topic": "Work",
+      "feeling": "frustration",
+      "client_turn_ids": ["t2"],
+      "explanation": "Asked whether she was sad about the cancelled project, the client corrects this to frustration about the months she put in."
+    },
+    {
+      "topic": "work",
+      "feeling": "sadness",
+      "client_turn_ids": ["t1"],
+      "explanation": "The therapist asks about sadness."
+    }
+  ],
+  "follow_up_questions": [
+    {
+      "question": "What part of the cancelled project felt most like wasted effort?",
+      "reason": "The client links her frustration to the months she put into it.",
+      "client_turn_ids": ["t2"]
+    }
+  ],
+  "insufficient_evidence": false
+}
