@@ -261,6 +261,41 @@ class ClipLinkResponse(BaseModel):
     end: float | None = None
 
 
+class TimelinePoint(BaseModel):
+    """One kept finding, placed at its earliest cited turn (quote and link from that turn)."""
+
+    time: float  # seconds from the excerpt start
+    topic: str
+    feeling: str
+    turn_ids: list[str]
+    quote: str
+    youtube_link: str
+
+
+class TimelineShift(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
+
+    from_feeling: str = Field(alias="from")
+    to_feeling: str = Field(alias="to")
+    at_time: float
+    turn_id: str
+    youtube_link: str
+
+
+class TimelineSummary(BaseModel):
+    start_feeling: str | None
+    end_feeling: str | None
+    shift_count: int
+    sentence: str
+
+
+class EmotionTimelineResponse(BaseModel):
+    job_id: str
+    points: list[TimelinePoint]
+    shifts: list[TimelineShift]
+    summary: TimelineSummary
+
+
 class JobEvent(BaseModel):
     """Progress message published by workers on the job.events queue."""
 

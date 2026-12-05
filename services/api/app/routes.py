@@ -22,10 +22,12 @@ from app.schemas import (
     AnalysisStats,
     ClipLinkResponse,
     CreateSessionsRequest,
+    EmotionTimelineResponse,
     Evidence,
     FindingOut,
     QuestionOut,
     RejectedOut,
+    TimelinePoint,
     TopicFindingOut,
     TopicOut,
     TopicQuestionOut,
@@ -43,6 +45,7 @@ from app.schemas import (
     TranscriptTurn,
     validate_item,
 )
+from app.timeline import compute_shifts, summarize
 from app.youtube import youtube_link
 from shared import queues
 from shared.config import Settings
@@ -259,6 +262,13 @@ def _feelings_over_time(feelings: list[str]) -> list[str]:
     return sequence
 
 
+def _require_finished_analysis(job: sqlite3.Row) -> None:
+    if (job["stage"], job["status"]) != ("analysis", "finished"):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"Analysis not ready (job is {job['stage']}/{job['status']})"
+        )
+
+
 def _turns_by_id(db: Database, job_id: str) -> dict[str, sqlite3.Row]:
     return {t["turn_id"]: t for t in db.list_turns(job_id)}
 
@@ -289,10 +299,7 @@ def get_result(
     job = db.get_job(_parse_job_id(job_id), owner)
     if job is None:
         raise _not_found()
-    if (job["stage"], job["status"]) != ("analysis", "finished"):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, f"Analysis not ready (job is {job['stage']}/{job['status']})"
-        )
+    _require_finished_analysis(job)
 
     turns = _turns_by_id(db, job["job_id"])
 
@@ -608,3 +615,38 @@ def get_clip_link(
         start=turn["start_seconds"] if turn is not None else None,
         end=turn["end_seconds"] if turn is not None else None,
     )
+
+
+# ---- emotion timeline ---------------------------------------------------
+
+
+@router.get("/jobs/{job_id}/emotion-timeline", response_model=EmotionTimelineResponse)
+def get_emotion_timeline(
+    job_id: str, owner: str = Depends(current_user), db: Database = Depends(get_db)
+) -> EmotionTimelineResponse:
+    """Feelings over the session, from stored kept findings and turns only (no model calls)."""
+    job = db.get_job(_parse_job_id(job_id), owner)
+    if job is None:
+        raise _not_found()
+    _require_finished_analysis(job)
+
+    turns = _turns_by_id(db, job["job_id"])
+    entries: list[tuple[float, int, TimelinePoint]] = []
+    for item in db.list_analysis_items(job["job_id"]):
+        if (item["kind"], item["status"]) != ("finding", "kept"):
+            continue
+        cited = sorted(_evidence(job["youtube_url"], job["start_seconds"], turns, item["client_turn_ids"]),
+                       key=lambda e: e.start)
+        if not cited:  # no stored turn left to place it on the timeline
+            continue
+        first = cited[0]
+        entries.append((first.start, item["position"], TimelinePoint(
+            time=first.start, topic=item["topic"] or "", feeling=item["feeling"] or UNCLEAR,
+            turn_ids=[e.turn_id for e in cited], quote=first.quote, youtube_link=first.youtube_link,
+        )))
+    entries.sort(key=lambda entry: entry[:2])
+    points = [entry[2] for entry in entries]
+
+    shifts = compute_shifts(points)
+    return EmotionTimelineResponse(job_id=job["job_id"], points=points, shifts=shifts,
+                                   summary=summarize(points, shifts))
