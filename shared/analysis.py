@@ -140,6 +140,34 @@ class _UnusableOutput(Exception):
     """The model answered, but the output cannot be used; worth one retry."""
 
 
+class _SchemaRejected(Exception):
+    """HTTP 400 while asking for response_format json_schema; worth one retry with json_object."""
+
+
+SCHEMA_REJECTED_REASON = "LLM provider rejected the structured output request (HTTP 400)"
+JSON_OBJECT_SYSTEM_PROMPT = (
+    SYSTEM_PROMPT
+    + "\nThe JSON must match this JSON Schema exactly:\n"
+    + json.dumps(RESPONSE_SCHEMA, separators=(",", ":"))
+)
+
+
+def _token_count(value: Any) -> int:
+    """A usage number from the provider, or 0 if missing or not an integer."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def usage_counts(data: Any) -> tuple[int, int, int]:
+    """(prompt, completion, reasoning) tokens from an OpenRouter/OpenAI-style ``usage`` block."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    return (_token_count(usage.get("prompt_tokens")), _token_count(usage.get("completion_tokens")),
+            _token_count(reasoning))
+
+
 def _status_reason(status_code: int) -> str:
     if status_code in (401, 403):
         return "LLM provider rejected the API key"
@@ -189,7 +217,13 @@ def parse_model_content(content: Any) -> dict[str, Any]:
 
 
 class OpenRouterAnalyzer(Analyzer):
-    """OpenRouter chat completions with structured JSON output, at most a few calls per job."""
+    """OpenRouter chat completions with structured JSON output, at most a few calls per job.
+
+    Reasoning is turned off. If the provider answers HTTP 400 to response_format
+    json_schema, the call is retried once with json_object (the schema then goes
+    in the system prompt); that retry counts toward the call budget, and the rest
+    of the job keeps using json_object.
+    """
 
     name = "llm"
 
@@ -214,7 +248,7 @@ class OpenRouterAnalyzer(Analyzer):
     @property
     def cache_identity(self) -> str:
         return (f"openrouter:{self.model}:prompt-{PROMPT_VERSION}:max_tokens-{self._max_tokens}"
-                f":temperature-0:window-{EXCHANGE_SIZE}-{EXCHANGE_STEP}")
+                f":temperature-0:reasoning-off:window-{EXCHANGE_SIZE}-{EXCHANGE_STEP}")
 
     def analyze(self, exchanges: Sequence[Exchange]) -> ModelOutput:
         batches = _batch_exchanges(exchanges, self._max_input_chars)
@@ -225,6 +259,7 @@ class OpenRouterAnalyzer(Analyzer):
             )
         output = ModelOutput()
         insufficient: list[bool] = []
+        use_schema = True  # switched off for the rest of the job after a 400 on json_schema
         for index, batch in enumerate(batches):
             batches_left = len(batches) - index - 1
             attempts = 0
@@ -232,8 +267,14 @@ class OpenRouterAnalyzer(Analyzer):
                 output.calls += 1
                 attempts += 1
                 try:
-                    data = self._call(batch, output.calls)
+                    data = self._call(batch, output.calls, use_schema)
                     break
+                except _SchemaRejected:
+                    if output.calls + batches_left >= self._max_calls:
+                        raise AnalysisError(SCHEMA_REJECTED_REASON, calls=output.calls) from None
+                    logger.warning("Model rejected response_format json_schema (HTTP 400); "
+                                   "retrying with json_object")
+                    use_schema = False
                 except _UnusableOutput as exc:
                     if output.calls + batches_left >= self._max_calls:
                         suffix = f" after {attempts} attempts" if attempts > 1 else ""
@@ -248,21 +289,28 @@ class OpenRouterAnalyzer(Analyzer):
         output.insufficient_evidence = bool(insufficient) and all(insufficient)
         return output
 
-    def _call(self, batch: list[Exchange], call_number: int) -> dict[str, Any]:
+    def _call(self, batch: list[Exchange], call_number: int, use_schema: bool = True) -> dict[str, Any]:
+        if use_schema:
+            system_prompt = SYSTEM_PROMPT
+            response_format: dict[str, Any] = {
+                "type": "json_schema",
+                "json_schema": {"name": "session_analysis", "strict": True, "schema": RESPONSE_SCHEMA},
+            }
+        else:
+            system_prompt, response_format = JSON_OBJECT_SYSTEM_PROMPT, {"type": "json_object"}
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": build_user_message(batch)},
             ],
             "temperature": 0,
             "max_tokens": self._max_tokens,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "session_analysis", "strict": True, "schema": RESPONSE_SCHEMA},
-            },
+            "reasoning": {"enabled": False},
+            "response_format": response_format,
         }
-        logger.info("LLM call %d: model %s, %d exchanges", call_number, self.model, len(batch))
+        logger.info("LLM call %d: model %s, %d exchanges, response_format %s",
+                    call_number, self.model, len(batch), response_format["type"])
         try:
             response = self._client.post(
                 OPENROUTER_URL,
@@ -276,11 +324,17 @@ class OpenRouterAnalyzer(Analyzer):
 
         if response.status_code != 200:
             logger.warning("LLM provider returned HTTP %d", response.status_code)
+            if response.status_code == 400 and use_schema:
+                raise _SchemaRejected()
             raise AnalysisError(_status_reason(response.status_code))
         try:
             data = response.json()
         except ValueError:
             raise AnalysisError("LLM provider returned an invalid response") from None
+        # Numbers only: never the response content.
+        prompt_tokens, completion_tokens, reasoning_tokens = usage_counts(data)
+        logger.info("LLM call %d usage: prompt_tokens=%d completion_tokens=%d reasoning_tokens=%d",
+                    call_number, prompt_tokens, completion_tokens, reasoning_tokens)
         if isinstance(data, dict) and data.get("error"):
             code = data["error"].get("code") if isinstance(data["error"], dict) else None
             raise AnalysisError(f"LLM provider error ({code})" if isinstance(code, int) else "LLM provider error")
