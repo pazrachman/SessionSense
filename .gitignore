@@ -19,3 +19,4 @@ CLAUDE.md
 # cProfile run outputs (kept locally for the video)
 profile_*.json
 profile_*.txt
+samples/*.txt
