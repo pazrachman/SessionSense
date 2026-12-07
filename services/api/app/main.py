@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -19,6 +20,7 @@ from shared.config import Settings
 from shared.logging_setup import setup_logging
 from shared.publisher import RabbitPublisher
 from shared.storage import Storage
+from shared.tracing import setup_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ def create_app(
     publisher: RabbitPublisher | None = None,
     storage: Storage | None = None,
     start_consumer: bool = True,
+    tracer_provider: Any = None,
 ) -> FastAPI:
     db = Database(settings.database_path)
     publisher = publisher if publisher is not None else RabbitPublisher(settings)
@@ -51,6 +54,8 @@ def create_app(
             if consumer is not None:
                 consumer.stop()
             publisher.close()
+            if tracer_provider is not None:
+                tracer_provider.shutdown()  # flush spans still waiting for export
 
     app = FastAPI(title="SessionSense API", version="0.3.0", lifespan=lifespan)
     app.state.settings = settings
@@ -69,4 +74,4 @@ def create_app(
 def build_app() -> FastAPI:
     settings = Settings.from_env()
     setup_logging("api", settings.log_level, settings.secret_values())
-    return create_app(settings)
+    return create_app(settings, tracer_provider=setup_tracing("api", settings))

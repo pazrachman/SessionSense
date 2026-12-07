@@ -51,6 +51,7 @@ from shared import queues
 from shared.config import Settings
 from shared.publisher import PublishError, RabbitPublisher
 from shared.citations import MAX_TOPIC_LENGTH, UNCLEAR, normalize_topic
+from shared import tracing
 from shared.storage import Storage, StorageError, clip_key
 
 logger = logging.getLogger(__name__)
@@ -123,14 +124,16 @@ def _parse_job_id(job_id: str) -> str:
 def _create_media_job(db: Database, owner: str, index: int, item: MediaItem) -> ItemResult:
     job_id = str(uuid.uuid4())
     reason = media_reason(job_id, item.media_kind)
-    db.create_job(
-        NewJob(
-            job_id=job_id, owner=owner, title=item.title, source_type="media",
-            youtube_url=item.youtube_url, start_seconds=item.start_seconds,
-            duration_seconds=item.duration_seconds, media_kind=item.media_kind,
-            stage="media", status="waiting", status_reason=reason,
+    with tracing.job_span("job.submit", job_id, "media", attributes={"job.source_type": "media"}):
+        db.create_job(
+            NewJob(
+                job_id=job_id, owner=owner, title=item.title, source_type="media",
+                youtube_url=item.youtube_url, start_seconds=item.start_seconds,
+                duration_seconds=item.duration_seconds, media_kind=item.media_kind,
+                stage="media", status="waiting", status_reason=reason,
+                trace_context=tracing.serialize_current_context(),
+            )
         )
-    )
     return ItemResult(index=index, job_id=job_id, stage="media", status="waiting", next_step=reason)
 
 
@@ -156,6 +159,16 @@ def _create_transcript_job(
         next_step = f"Confirm which speaker is the client and which is the therapist via POST /jobs/{job_id}/roles."
         speakers = [turn.speaker for turn in item.turns]
 
+    with tracing.job_span("job.submit", job_id, stage, attributes={"job.source_type": "transcript"}):
+        return _store_transcript_job(db, storage, publisher, owner, index, item, job_id, stage, reason,
+                                     next_step, speakers, now, roles_known)
+
+
+def _store_transcript_job(
+    db: Database, storage: Storage, publisher: RabbitPublisher, owner: str, index: int,
+    item: TranscriptItem, job_id: str, stage: str, reason: str, next_step: str,
+    speakers: list[str], now: str | None, roles_known: bool,
+) -> ItemResult:
     db.create_job(
         NewJob(
             job_id=job_id, owner=owner, title=item.title, source_type="transcript",
@@ -163,6 +176,7 @@ def _create_transcript_job(
             duration_seconds=item.duration_seconds, media_kind=None,
             stage=stage, status="waiting", status_reason=reason,
             roles_confirmed_at=now, analysis_queued_at=now,
+            trace_context=tracing.serialize_current_context(),
         ),
         [
             NewTurn(speaker=speaker, start_seconds=turn.start, end_seconds=turn.end, text=turn.text,
@@ -362,6 +376,18 @@ def confirm_roles(
     job = db.get_job(job_id, owner)
     if job is None:
         raise _not_found()
+    # A new trace per request, linked to the job's submit span.
+    with tracing.job_span("job.confirm_roles", job_id, "roles", link_from=job["trace_context"]) as span:
+        row = _confirm_roles(job, mapping, owner, db, storage, publisher)
+        span.set_attribute("job.analysis_queued_at", row["analysis_queued_at"] or "")
+    return JobStatus(**_job_fields(row))
+
+
+def _confirm_roles(
+    job: sqlite3.Row, mapping: dict[str, str], owner: str, db: Database, storage: Storage,
+    publisher: RabbitPublisher,
+) -> sqlite3.Row:
+    job_id = job["job_id"]
     confirmable = (job["stage"], job["status"]) == ("roles", "waiting") or (
         job["stage"] == "analysis" and job["status"] in ("finished", "failed")
     )
@@ -393,7 +419,7 @@ def confirm_roles(
     logger.info("User %s confirmed roles for job %s", owner, job_id)
     row = db.get_job(job_id, owner)
     assert row is not None
-    return JobStatus(**_job_fields(row))
+    return row
 
 
 def _safe_filename(name: str | None) -> str:
@@ -424,6 +450,15 @@ def upload_media(
     job = db.get_job(job_id, owner)
     if job is None:
         raise _not_found()
+    with tracing.job_span("job.upload_media", job_id, "media", link_from=job["trace_context"]):
+        return _upload_media(job, file, owner, db, publisher, storage, settings)
+
+
+def _upload_media(
+    job: sqlite3.Row, file: UploadFile, owner: str, db: Database, publisher: RabbitPublisher,
+    storage: Storage, settings: Settings,
+) -> JobStatus:
+    job_id = job["job_id"]
     if job["source_type"] != "media" or job["stage"] != "media" or job["status"] != "waiting":
         raise HTTPException(status.HTTP_409_CONFLICT, "This job is not waiting for a media file")
     if job["media_uri"] is not None:

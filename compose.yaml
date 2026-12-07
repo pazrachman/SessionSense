@@ -21,6 +21,9 @@ x-app-environment: &app-environment
   LLM_API_KEY: ${LLM_API_KEY:-}
   LLM_MODEL: ${LLM_MODEL:-google/gemini-2.5-flash-lite}
   LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2000}
+  # Tracing: OTLP/HTTP to New Relic; nothing is exported while the key is empty.
+  NEW_RELIC_LICENSE_KEY: ${NEW_RELIC_LICENSE_KEY:-}
+  OTLP_ENDPOINT: ${OTLP_ENDPOINT:-https://otlp.nr-data.net:4318}
 
 # Workers refresh a heartbeat file every few seconds while consuming.
 x-worker-healthcheck: &worker-healthcheck

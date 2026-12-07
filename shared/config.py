@@ -17,6 +17,7 @@ VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MiB: a full session video
 DEFAULT_CLIP_LINK_TTL_SECONDS = 600  # presigned clip links expire after 10 minutes
 MAX_PRESIGN_SECONDS = 7 * 24 * 3600  # SigV4 limit
+DEFAULT_OTLP_ENDPOINT = "https://otlp.nr-data.net:4318"  # New Relic OTLP/HTTP (US)
 
 UserTokens = tuple[tuple[str, str], ...]
 
@@ -81,6 +82,10 @@ class Settings:
 
     worker_heartbeat_file: str = "/tmp/worker.heartbeat"
 
+    # Tracing: spans are exported only when the license key is set.
+    otlp_endpoint: str = DEFAULT_OTLP_ENDPOINT
+    new_relic_license_key: str = _secret()
+
     # API only
     user_tokens: UserTokens = field(default=(), repr=False, metadata={"secret": True})
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
@@ -144,6 +149,8 @@ class Settings:
             llm_model=get("LLM_MODEL", defaults.llm_model),
             llm_max_tokens=get_int("LLM_MAX_TOKENS", defaults.llm_max_tokens),
             worker_heartbeat_file=get("WORKER_HEARTBEAT_FILE", defaults.worker_heartbeat_file),
+            otlp_endpoint=get("OTLP_ENDPOINT", defaults.otlp_endpoint),
+            new_relic_license_key=get("NEW_RELIC_LICENSE_KEY", defaults.new_relic_license_key),
             user_tokens=parse_user_tokens(env.get("USER_TOKENS", "")),
             max_upload_bytes=get_int("MAX_UPLOAD_BYTES", defaults.max_upload_bytes),
             clip_link_ttl_seconds=get_int("CLIP_LINK_TTL_SECONDS", defaults.clip_link_ttl_seconds),

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     llm_calls          INTEGER NOT NULL DEFAULT 0,
     analysis_cache_hits INTEGER NOT NULL DEFAULT 0,
     insufficient_evidence INTEGER,
+    trace_context      TEXT,  -- W3C trace context (JSON) of the submit span; never secrets
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
@@ -93,6 +94,7 @@ MIGRATIONS = (
     ("jobs", "llm_calls", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "analysis_cache_hits", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "insufficient_evidence", "INTEGER"),
+    ("jobs", "trace_context", "TEXT"),
 )
 
 JOB_COLUMNS = (
@@ -100,7 +102,7 @@ JOB_COLUMNS = (
     "media_kind, media_uri, stage, status, status_reason, transcript_key, transcriber, "
     "provider_calls, cache_hits, roles_confirmed_at, analysis_queued_at, result_key, analyzer, "
     "analysis_model, prompt_version, llm_calls, analysis_cache_hits, insufficient_evidence, "
-    "created_at, updated_at"
+    "trace_context, created_at, updated_at"
 )
 TURN_COLUMNS = (
     "turn_id, speaker, COALESCE(speaker_label, speaker) AS speaker_label, "
@@ -132,6 +134,7 @@ class NewJob:
     status_reason: str | None
     roles_confirmed_at: str | None = None
     analysis_queued_at: str | None = None
+    trace_context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -222,13 +225,13 @@ class Database:
             conn.execute(
                 "INSERT INTO jobs (job_id, owner, title, source_type, youtube_url, start_seconds, "
                 "duration_seconds, media_kind, stage, status, status_reason, roles_confirmed_at, "
-                "analysis_queued_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "analysis_queued_at, trace_context, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job.job_id, job.owner, job.title, job.source_type, job.youtube_url,
                     job.start_seconds, job.duration_seconds, job.media_kind,
                     job.stage, job.status, job.status_reason,
-                    job.roles_confirmed_at, job.analysis_queued_at, now, now,
+                    job.roles_confirmed_at, job.analysis_queued_at, job.trace_context, now, now,
                 ),
             )
             _insert_turns(conn, job.job_id, turns)

@@ -14,6 +14,7 @@ from shared.logging_setup import setup_logging
 from shared.publisher import RabbitPublisher
 from shared.rabbitmq import MessageHandler, connect_with_retry, consume, declare_queues
 from shared.storage import Storage
+from shared.tracing import setup_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ def run_worker(
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
 
     logger.info("Starting with settings: %s", settings.describe())
+    tracer_provider = setup_tracing(service_name, settings)
     storage = Storage(settings)
     storage.ensure_bucket()
     publisher = RabbitPublisher(settings)
@@ -65,3 +67,4 @@ def run_worker(
         publisher.close()
         if connection.is_open:
             connection.close()
+        tracer_provider.shutdown()  # flush spans still waiting for export

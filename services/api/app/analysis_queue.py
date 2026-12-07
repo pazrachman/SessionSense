@@ -42,6 +42,8 @@ def queue_analysis(db: Database, storage: Storage, publisher: RabbitPublisher, j
             ],
         },
     )
-    publisher.publish(queues.ANALYSIS_JOBS, {"job_id": job_id, "transcript_key": key})
+    # The worker records the wait from analysis_queued_at to its start as span attributes.
+    publisher.publish(queues.ANALYSIS_JOBS, {"job_id": job_id, "transcript_key": key},
+                      queued_at=job["analysis_queued_at"])
     logger.info("Job %s queued for analysis", job_id)
     return key

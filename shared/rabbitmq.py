@@ -14,6 +14,7 @@ import pika
 from pika.adapters.blocking_connection import BlockingChannel
 from pika.exceptions import AMQPConnectionError
 
+from shared import tracing
 from shared.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -119,11 +120,14 @@ def consume(
     handler is running, which lets workers refresh a liveness heartbeat.
     ``stop_event`` is checked between messages, at least every
     ``inactivity_timeout`` seconds; a running handler is allowed to finish.
+
+    The handler runs in a CONSUMER span that continues the trace context found
+    in the message headers (shared.tracing.run_traced).
     """
     channel.basic_qos(prefetch_count=1)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="message-handler")
     try:
-        for method, _properties, body in channel.consume(
+        for method, properties, body in channel.consume(
             queue, inactivity_timeout=inactivity_timeout
         ):
             if stop_event is not None and stop_event.is_set():
@@ -134,7 +138,9 @@ def consume(
             if method is None:  # inactivity timeout, no message
                 continue
 
-            future = executor.submit(handler, body)
+            headers = getattr(properties, "headers", None)
+            # The span starts on the handler thread, where the handler's publishes happen.
+            future = executor.submit(tracing.run_traced, queue, headers, body, handler)
             _wait_keeping_connection_alive(channel, future, on_tick, poll_interval)
 
             error = future.exception()

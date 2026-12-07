@@ -12,6 +12,7 @@ import pika
 from pika.adapters.blocking_connection import BlockingChannel
 from pika.exceptions import AMQPError
 
+from shared import tracing
 from shared.config import Settings
 from shared.rabbitmq import connect_with_retry
 
@@ -28,6 +29,9 @@ class RabbitPublisher:
     Keeps one connection open (created on first use) and reconnects once if a
     publish fails. Every message must contain a ``job_id``. Tests subclass this
     and override ``_send``.
+
+    Each publish runs in a PRODUCER span; its trace context and the time the
+    job was queued travel in the message headers (see shared.tracing).
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -37,16 +41,18 @@ class RabbitPublisher:
         self._channel: BlockingChannel | None = None
         self._declared: set[str] = set()
 
-    def publish(self, queue: str, payload: Mapping[str, Any]) -> None:
+    def publish(self, queue: str, payload: Mapping[str, Any], *, queued_at: str | None = None) -> None:
+        """``queued_at`` (ISO 8601) defaults to now; the analysis queue passes the
+        job's analysis_queued_at so the worker can record the real wait."""
         if not payload.get("job_id"):
             raise ValueError("Every pipeline message must include a job_id")
         body = json.dumps(dict(payload)).encode("utf-8")
 
-        with self._lock:
+        with tracing.publish_span(queue, payload, queued_at) as headers, self._lock:
             last_error = ""
             for attempt in (1, 2):
                 try:
-                    self._send(queue, body)
+                    self._send(queue, body, headers)
                     return
                 except AMQPError as exc:
                     last_error = type(exc).__name__
@@ -54,13 +60,13 @@ class RabbitPublisher:
                         "Publishing to '%s' failed (attempt %d, %s)", queue, attempt, last_error
                     )
                     self._reset()
-        raise PublishError(f"Could not publish to '{queue}' ({last_error})")
+            raise PublishError(f"Could not publish to '{queue}' ({last_error})")
 
     def close(self) -> None:
         with self._lock:
             self._reset()
 
-    def _send(self, queue: str, body: bytes) -> None:
+    def _send(self, queue: str, body: bytes, headers: Mapping[str, str] | None = None) -> None:
         channel = self._ensure_channel()
         if queue not in self._declared:
             channel.queue_declare(queue=queue, durable=True)
@@ -72,6 +78,7 @@ class RabbitPublisher:
             properties=pika.BasicProperties(
                 content_type="application/json",
                 delivery_mode=pika.DeliveryMode.Persistent,
+                headers=dict(headers or {}),
             ),
         )
 

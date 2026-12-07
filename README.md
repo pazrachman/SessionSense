@@ -32,6 +32,15 @@ docker compose ps      # all services should be "healthy"
 
 Analysis prompt v2 asks for broad topic labels (work, relationships, family, self-worth, health, anger, coping, daily life) and puts the detail in the explanation, so topic search groups related findings. Bumping `PROMPT_VERSION` changes the analysis cache key, so results from v1 are not reused.
 
+## Tracing
+
+The API and the three workers send OpenTelemetry spans by OTLP/HTTP to New Relic (`OTLP_ENDPOINT`, default `https://otlp.nr-data.net:4318`) with the `api-key` header from `NEW_RELIC_LICENSE_KEY`. If the key is empty, nothing is exported.
+
+- Trace context (W3C `traceparent`) travels in RabbitMQ message headers, so each worker continues the trace of the request or worker that queued the job. Results flow back the same way through `job.events`.
+- Each job stores its submit span's trace context. `POST /jobs/{job_id}/roles` and media upload start a new trace that links to it.
+- Every span has `job_id` and `stage`. Consumer spans also record `job.queued_at`, `worker.started_at` and `job.queue_wait_seconds`. For analysis, `job.queued_at` is the job's `analysis_queued_at`.
+- Spans never contain transcript text, object keys, tokens, clip URLs or exception messages (only `error.type`).
+
 ## Tests
 
 ```bash
