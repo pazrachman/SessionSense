@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from urllib.parse import parse_qs, urlparse
@@ -11,6 +12,7 @@ PATH_PREFIXES = ("/shorts/", "/live/", "/embed/")
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+@functools.lru_cache(maxsize=256)
 def video_id(url: str) -> str:
     """Extract the video ID from a watch, youtu.be, shorts, live or embed URL."""
     parsed = urlparse(url)

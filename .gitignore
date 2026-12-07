@@ -15,3 +15,7 @@ samples/*.webm
 # Local Claude Code settings and notes stay out of the repo
 .claude/
 CLAUDE.md
+
+# cProfile run outputs (kept locally for the video)
+profile_*.json
+profile_*.txt
