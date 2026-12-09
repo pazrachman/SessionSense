@@ -20,3 +20,5 @@ CLAUDE.md
 profile_*.json
 profile_*.txt
 samples/*.txt
+samples/*.sh
+venv/
