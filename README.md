@@ -1,11 +1,47 @@
 # SessionSense
 
-Backend for reviewing therapy sessions. This is the skeleton: every service starts and is healthy, with no business logic yet.
+**An AI pipeline that turns a therapy-session recording into findings a reviewer can trust: every claim the LLM makes must cite the transcript, or it is rejected.**
+
+Course project, *Advanced Systems Development Using AI* (Reichman University, 2026). The sessions are public role-play demonstrations from YouTube, not real patients.
+
+## Highlights
+
+- **Distributed pipeline:** a FastAPI API and three Python workers connected by RabbitMQ queues, with S3-compatible object storage (SeaweedFS) and SQLite. One `docker compose up` starts everything, with health checks.
+- **Media, transcript, analysis:** FFmpeg cuts the excerpt, Deepgram transcribes it, and an LLM (via OpenRouter) extracts findings and follow-up questions.
+- **Validation of LLM output:** a pure citation check keeps a finding only if every turn it cites exists in the session and is a client turn. Anything else is rejected and stored with the reasons.
+- **Testing:** a pytest suite with stubs for Deepgram and the LLM (`TRANSCRIBER=stub`, `ANALYZER=stub`), so it runs with no network and no API cost. An end-to-end rehearsal script (`samples/rehearsal_check.sh`) runs 12 checks against the running stack: caching, topic search, emotion timeline, signed clip links, per-user isolation and persistence after a restart.
+- **Observability:** OpenTelemetry traces follow each job across the API and every worker (trace context travels in RabbitMQ headers) and are exported to New Relic, with the queue wait of each stage.
+- **Performance:** the analysis path was profiled with cProfile and cut from 131k to 71k function calls, with the same output.
+- **Security:** bearer-token users, per-user isolation (another user's job returns 404), clip links that expire, and no secrets or transcript text in logs or spans.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -->|POST /sessions| API[API<br/>FastAPI + SQLite]
+    API -->|media.jobs| MW[Media worker<br/>FFmpeg]
+    MW -->|excerpt clip| S3[(SeaweedFS<br/>S3 storage)]
+    MW -->|transcription.jobs| TW[Transcription worker<br/>Deepgram + cache]
+    C -->|POST /jobs/id/roles| API
+    API -->|analysis.jobs| AW[Analysis worker<br/>LLM + citation check]
+    MW & TW & AW -->|job.events| API
+    C -->|result, topic search,<br/>emotion timeline, clip link| API
+```
+
+| Endpoint | What it does |
+|---|---|
+| `POST /sessions` | Submit a session (transcript or media) and get a job ID at once |
+| `POST /jobs/{job_id}/media` | Upload the audio or video file for a media job |
+| `POST /jobs/{job_id}/roles` | Confirm which speaker is the therapist and which is the client |
+| `GET /jobs/{job_id}`, `/transcript`, `/result` | Job status, transcript and checked analysis |
+| `GET /topics/search`, `/jobs/{job_id}/emotion-timeline`, `/jobs/{job_id}/clip-link` | See below |
+
+Interactive API docs: http://localhost:8000/docs
 
 ## Run
 
 ```bash
-cp .env.example .env   # optional; empty values use the defaults
+cp .env.example .env   # keys are optional: with empty values the stubs are used
 docker compose up --build -d
 docker compose ps      # all services should be "healthy"
 ```
@@ -18,9 +54,13 @@ docker compose ps      # all services should be "healthy"
 
 ## Layout
 
-- `services/api`: FastAPI app (`GET /health`), SQLite on the `api-sqlite` volume
-- `services/media_worker`, `services/transcription_worker`, `services/analysis_worker`: consume `media.jobs`, `transcription.jobs`, `analysis.jobs`. For now each one logs the message and acks it.
-- `shared/`: config from the environment, logging (with secret masking), RabbitMQ helpers (retrying connect, durable queues), worker heartbeat, and the `Transcriber` and `Analyzer` interfaces with their stubs
+- `services/api`: FastAPI app, SQLite on the `api-sqlite` volume
+- `services/media_worker`: cuts the excerpt with FFmpeg and stores it
+- `services/transcription_worker`: transcribes with Deepgram, with a cache
+- `services/analysis_worker`: LLM analysis and the citation check
+- `shared/`: config from the environment, logging (with secret masking), RabbitMQ helpers (retrying connect, durable queues), tracing, storage, and the `Transcriber` and `Analyzer` interfaces with their stubs
+- `samples/`: the session excerpts used in the demo and `rehearsal_check.sh`
+- `scripts/profile_analysis.py`: the cProfile run on saved fictional input
 
 `TRANSCRIBER=stub|deepgram` and `ANALYZER=stub|llm` select the implementation. Both default to `stub`.
 
